@@ -1,0 +1,163 @@
+package com.example.raiders;
+
+import java.io.IOException;
+import java.io.Reader;
+import java.io.Writer;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Properties;
+import java.util.Set;
+import net.minecraft.core.BlockPos;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.Difficulty;
+import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.storage.LevelResource;
+
+/** 部隊全体の管理: 出現、撤退、常時読み込み、保存 */
+public class Team {
+    static final int RESPAWN_TICKS = 20 * 30;
+    private static final int APPEAR_TICKS = 20 * 60 * 5;
+
+    private final List<Raider> raiders = new ArrayList<>();
+    private final Set<Chunk> forced = new HashSet<>();
+    private BlockPos base;
+    private int elapsed;
+    private int threshold = 3;
+    boolean retreating;
+
+    private record Chunk(int x, int z) {}
+
+    private static Path file(MinecraftServer server) {
+        return server.getWorldPath(LevelResource.ROOT).resolve("raiders.properties");
+    }
+
+    void load(MinecraftServer server) {
+        raiders.clear();
+        forced.clear();
+        base = null;
+        elapsed = 0;
+        retreating = false;
+        Path path = file(server);
+        if (!Files.exists(path)) return;
+        Properties data = new Properties();
+        try (Reader in = Files.newBufferedReader(path)) {
+            data.load(in);
+        } catch (IOException e) {
+            throw new IllegalStateException("raiders.properties を読み込めません", e);
+        }
+        elapsed = Integer.parseInt(data.getProperty("elapsed", "0"));
+        threshold = Integer.parseInt(data.getProperty("threshold", "3"));
+        retreating = Boolean.parseBoolean(data.getProperty("retreating", "false"));
+        if (!data.containsKey("base")) return;
+        base = BlockPos.of(Long.parseLong(data.getProperty("base")));
+        for (int i = 0; i < 15; i++) {
+            Raider r = new Raider(this, i, i < 10);
+            r.load(data.getProperty("r" + i));
+            raiders.add(r);
+        }
+    }
+
+    private void save(MinecraftServer server) {
+        Properties data = new Properties();
+        data.setProperty("elapsed", "" + elapsed);
+        data.setProperty("threshold", "" + threshold);
+        data.setProperty("retreating", "" + retreating);
+        if (base != null) {
+            data.setProperty("base", "" + base.asLong());
+            for (int i = 0; i < raiders.size(); i++) data.setProperty("r" + i, raiders.get(i).save());
+        }
+        try (Writer out = Files.newBufferedWriter(file(server))) {
+            data.store(out, "raiders");
+        } catch (IOException e) {
+            System.err.println("[raiders] 保存に失敗: " + e);
+        }
+    }
+
+    void stop(MinecraftServer server) {
+        save(server);
+        for (Raider r : raiders) r.discard(server.overworld());
+        for (Chunk c : forced) server.overworld().setChunkForced(c.x(), c.z(), false);
+        forced.clear();
+        raiders.clear();
+    }
+
+    void tick(MinecraftServer server) {
+        ServerLevel level = server.overworld();
+        List<ServerPlayer> players = server.getPlayerList().getPlayers();
+        if (players.isEmpty() || level.getDifficulty() == Difficulty.PEACEFUL) return;
+        elapsed++;
+        if (base == null) {
+            if (elapsed < APPEAR_TICKS) return;
+            if (!appear(level, players)) return;
+            say(server, "どこかで何かが動き出した…");
+        }
+        ServerPlayer target = nearestPlayer(level, players);
+        if (elapsed % 10 == 0) updateChunks(level);
+        for (Raider r : raiders) r.tick(level, target, base);
+        updateRetreat(server, level);
+        if (elapsed % 1200 == 0) save(server);
+    }
+
+    private boolean appear(ServerLevel level, List<ServerPlayer> players) {
+        ServerPlayer player = players.stream().filter(p -> p.level() == level).findFirst().orElse(null);
+        if (player == null) return false;
+        double angle = level.getRandom().nextDouble() * Math.PI * 2;
+        int x = player.getBlockX() + (int) (Math.cos(angle) * 96);
+        int z = player.getBlockZ() + (int) (Math.sin(angle) * 96);
+        level.getChunk(x >> 4, z >> 4);
+        base = new BlockPos(x, level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z), z);
+        for (int i = 0; i < 15; i++) raiders.add(new Raider(this, i, i < 10));
+        return true;
+    }
+
+    /** 生存が1〜3体まで減ったら撤退し、10体以上に戻ったら再び攻める */
+    private void updateRetreat(MinecraftServer server, ServerLevel level) {
+        long alive = raiders.stream().filter(Raider::isAlive).count();
+        if (!retreating && alive >= 1 && alive <= threshold) {
+            retreating = true;
+            say(server, "襲撃部隊が撤退していく…");
+        } else if (retreating && alive >= 10) {
+            retreating = false;
+            threshold = 1 + level.getRandom().nextInt(3);
+        }
+    }
+
+    private static void say(MinecraftServer server, String text) {
+        server.getPlayerList().broadcastSystemMessage(Component.literal(text), false);
+    }
+
+    private ServerPlayer nearestPlayer(ServerLevel level, List<ServerPlayer> players) {
+        ServerPlayer best = null;
+        double bestDist = Double.MAX_VALUE;
+        for (ServerPlayer p : players) {
+            if (p.level() != level || p.isSpectator() || !p.isAlive()) continue;
+            double d = p.blockPosition().distSqr(base);
+            if (d < bestDist) { best = p; bestDist = d; }
+        }
+        return best;
+    }
+
+    /** 各メンバーの周囲3x3チャンクを強制読み込みして、遠くでも動けるようにする */
+    private void updateChunks(ServerLevel level) {
+        Set<Chunk> wanted = new HashSet<>();
+        for (Raider r : raiders) {
+            BlockPos p = r.position(base);
+            for (int dx = -1; dx <= 1; dx++)
+                for (int dz = -1; dz <= 1; dz++)
+                    wanted.add(new Chunk((p.getX() >> 4) + dx, (p.getZ() >> 4) + dz));
+        }
+        for (Chunk c : wanted)
+            if (!forced.contains(c) && level.setChunkForced(c.x(), c.z(), true)) forced.add(c);
+        forced.removeIf(c -> {
+            if (wanted.contains(c)) return false;
+            level.setChunkForced(c.x(), c.z(), false);
+            return true;
+        });
+    }
+}

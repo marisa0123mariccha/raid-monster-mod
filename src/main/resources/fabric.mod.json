@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "raiders",
+  "version": "2.0.0",
+  "name": "Raiders",
+  "description": "資材を集めてプレイヤーを狙うゾンビとスケルトンの部隊",
+  "environment": "*",
+  "entrypoints": { "main": ["com.example.raiders.RaidersMod"] },
+  "depends": { "fabricloader": ">=0.20.0", "minecraft": "26.4.x", "java": ">=25", "fabric-api": "*" }
+}
