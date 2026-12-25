@@ -280,7 +280,7 @@ public class Raider {
                 BlockState state = level.getBlockState(resource);
                 if (state.is(Blocks.LAVA)) { // 水をかけて黒曜石にする
                     level.setBlockAndUpdate(resource, Blocks.OBSIDIAN.defaultBlockState());
-                    mob.swing(InteractionHand.MAIN_HAND);
+                    mob.swing(InteractionHand.MAIN_HAND, SwingAnimation.SWING);
                 } else mine(level, resource);
             } else travel(level, resource);
             return true;
@@ -321,7 +321,7 @@ public class Raider {
         LivingEntity cow = cows.get(0);
         if (mob.distanceTo(cow) < 2.3) {
             if (cooldown == 0) {
-                mob.swing(InteractionHand.MAIN_HAND);
+                mob.swing(InteractionHand.MAIN_HAND, SwingAnimation.SWING);
                 mob.doHurtTarget(level, cow);
                 cooldown = 20;
                 if (!cow.isAlive()) xp += 2;
@@ -391,7 +391,7 @@ public class Raider {
             }
         } else if (dist < 2.3) {
             if (cooldown == 0) {
-                mob.swing(InteractionHand.MAIN_HAND);
+                mob.swing(InteractionHand.MAIN_HAND, SwingAnimation.SWING);
                 mob.doHurtTarget(level, enemy);
                 cooldown = 20;
             }
@@ -561,7 +561,7 @@ public class Raider {
         mob.getNavigation().stop();
         mob.setItemSlot(EquipmentSlot.MAINHAND, best);
         mob.getLookControl().setLookAt(p.getX() + 0.5, p.getY() + 0.5, p.getZ() + 0.5);
-        if (breakTicks++ % 5 == 0) mob.swing(InteractionHand.MAIN_HAND);
+        if (breakTicks++ % 5 == 0) mob.swing(InteractionHand.MAIN_HAND, SwingAnimation.SWING);
         progress += hardness == 0 ? 1 : speed / hardness / (correct ? 30 : 100);
         level.destroyBlockProgress(mob.getId(), p, Math.min(9, (int) (progress * 10)));
         if (progress < 1) return;
