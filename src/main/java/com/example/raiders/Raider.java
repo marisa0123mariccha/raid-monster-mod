@@ -11,7 +11,8 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
-import net.minecraft.world.entity.SwingAnimation;
+import net.minecraft.world.item.component.SwingAnimation;
+import net.minecraft.world.item.component.SwingAnimationType;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.EquipmentSlot;
@@ -280,7 +281,7 @@ public class Raider {
                 BlockState state = level.getBlockState(resource);
                 if (state.is(Blocks.LAVA)) { // 水をかけて黒曜石にする
                     level.setBlockAndUpdate(resource, Blocks.OBSIDIAN.defaultBlockState());
-                    mob.swing(InteractionHand.MAIN_HAND, SwingAnimation.SWING);
+                    mob.swing(InteractionHand.MAIN_HAND, new SwingAnimation(SwingAnimationType.WHACK, 6));
                 } else mine(level, resource);
             } else travel(level, resource);
             return true;
@@ -321,7 +322,7 @@ public class Raider {
         LivingEntity cow = cows.get(0);
         if (mob.distanceTo(cow) < 2.3) {
             if (cooldown == 0) {
-                mob.swing(InteractionHand.MAIN_HAND, SwingAnimation.SWING);
+                mob.swing(InteractionHand.MAIN_HAND, new SwingAnimation(SwingAnimationType.WHACK, 6));
                 mob.doHurtTarget(level, cow);
                 cooldown = 20;
                 if (!cow.isAlive()) xp += 2;
@@ -391,7 +392,7 @@ public class Raider {
             }
         } else if (dist < 2.3) {
             if (cooldown == 0) {
-                mob.swing(InteractionHand.MAIN_HAND, SwingAnimation.SWING);
+                mob.swing(InteractionHand.MAIN_HAND, new SwingAnimation(SwingAnimationType.WHACK, 6));
                 mob.doHurtTarget(level, enemy);
                 cooldown = 20;
             }
@@ -561,7 +562,7 @@ public class Raider {
         mob.getNavigation().stop();
         mob.setItemSlot(EquipmentSlot.MAINHAND, best);
         mob.getLookControl().setLookAt(p.getX() + 0.5, p.getY() + 0.5, p.getZ() + 0.5);
-        if (breakTicks++ % 5 == 0) mob.swing(InteractionHand.MAIN_HAND, SwingAnimation.SWING);
+        if (breakTicks++ % 5 == 0) mob.swing(InteractionHand.MAIN_HAND, new SwingAnimation(SwingAnimationType.WHACK, 6));
         progress += hardness == 0 ? 1 : speed / hardness / (correct ? 30 : 100);
         level.destroyBlockProgress(mob.getId(), p, Math.min(9, (int) (progress * 10)));
         if (progress < 1) return;
@@ -606,7 +607,7 @@ public class Raider {
         else if (inv[PLANKS] > 0) { inv[PLANKS]--; block = Blocks.OAK_PLANKS; }
         else return;
         level.setBlockAndUpdate(p, block.defaultBlockState());
-        mob.swing(InteractionHand.MAIN_HAND);
+        mob.swing(InteractionHand.MAIN_HAND, new SwingAnimation(SwingAnimationType.WHACK, 6));
     }
 
     private BlockPos findResource(ServerLevel level) {
@@ -674,7 +675,7 @@ public class Raider {
     private void finishCraft(ServerLevel level) {
         if (level.getBlockState(placedBlock).is(Blocks.ENCHANTING_TABLE)) enchant(true);
         else if (level.getBlockState(placedBlock).is(Blocks.CRAFTING_TABLE)) nextRecipe(level, true);
-        mob.swing(InteractionHand.MAIN_HAND);
+        mob.swing(InteractionHand.MAIN_HAND, new SwingAnimation(SwingAnimationType.WHACK, 6));
         clearPlaced(level);
         equip(level);
     }
