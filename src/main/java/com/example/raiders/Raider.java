@@ -32,6 +32,7 @@ import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.phys.Vec3;
 
@@ -82,6 +83,8 @@ public class Raider {
     private BlockPos breaking, resource, pillar, placedBlock;
     private final Set<BlockPos> skipped = new HashSet<>();
     private boolean deployed; // 装備が揃って出撃中
+    private boolean fleeing; // 体力が少なくて逃げている
+    private BlockPos landingWater; // 着地用に置いた水
     private Integer towerY; // ゴーレム用の足場を積み始めた高さ
     private int beef, steak, eatTicks; // 生肉、焼いた肉、食べ終わるまで
     private int nextCraft;
@@ -143,6 +146,7 @@ public class Raider {
     // ---------- 出現と死亡 ----------
 
     void discard(ServerLevel level) {
+        removeWater(level);
         clearPlaced(level);
         if (mob != null) {
             stopBreaking(level);
@@ -161,7 +165,10 @@ public class Raider {
         }
         level.getChunk(at.getX() >> 4, at.getZ() >> 4);
         Mob m = zombie
-            ? new Zombie(level) { @Override public int getMaxFallDistance() { return 3; } }
+            ? new Zombie(level) {
+                @Override public int getMaxFallDistance() { return 3; }
+                @Override protected boolean convertsInWater() { return false; } // 溺死ゾンビにならない
+            }
             : new Skeleton(EntityTypes.SKELETON, level) { @Override public int getMaxFallDistance() { return 3; } };
         m.snapTo(at.getX() + 0.5, at.getY(), at.getZ() + 0.5, 0, 0);
         m.addTag(TAG);
@@ -174,6 +181,8 @@ public class Raider {
         uuid = m.getUUID();
         savedPos = null;
         stuckTicks = craftTicks = eatTicks = 0;
+        fleeing = false;
+        landingWater = null;
         towerY = null;
         breaking = resource = pillar = placedBlock = null;
         skipped.clear();
@@ -182,6 +191,7 @@ public class Raider {
     }
 
     private void die(ServerLevel level) {
+        removeWater(level);
         stopBreaking(level);
         clearPlaced(level);
         BlockPos at = mob.blockPosition();
@@ -235,6 +245,7 @@ public class Raider {
 
         age++;
         if (cooldown > 0) cooldown--;
+        waterLanding(level);
         mob.removeAllGoals(goal -> true); // 普通のAIは使わない
         if (!mob.isInLava()) mob.clearFire(); // 日光で燃えない
         if (mob.isInWater()) {
@@ -261,7 +272,10 @@ public class Raider {
             deployed = true;
             resource = null;
         }
-        if (eatTicks == 0 && steak > 0 && mob.getHealth() <= mob.getMaxHealth() - 8) {
+        if (mob.getHealth() <= 8) fleeing = true; // ハート4個以下
+        if (mob.getHealth() >= 14) fleeing = false;
+        if (eatTicks == 0 && (steak > 0 && (fleeing || mob.getHealth() <= mob.getMaxHealth() - 8)
+                || fleeing && beef > 0)) {
             eatTicks = 32; // プレイヤーと同じ約1.6秒
             clearPlaced(level);
             craftTicks = 0;
@@ -269,6 +283,10 @@ public class Raider {
         }
         if (eatTicks > 0) {
             eat(level, enemy);
+            return;
+        }
+        if (fleeing) {
+            flee(level, enemy);
             return;
         }
         if (fightGolem(level)) return;
@@ -304,12 +322,42 @@ public class Raider {
 
         if (!deployed) gather(level, base);
         else if (team.retreating) travel(level, base);
+        else if (beef + steak < 2 && hunt(level, true, 16)) return;
         else if (player != null) travel(level, player.blockPosition());
+    }
+
+    /** 敵から離れ、安全なら食料を探して回復を待つ */
+    private void flee(ServerLevel level, LivingEntity enemy) {
+        towerY = null;
+        pillar = null;
+        stopBreaking(level);
+        if (enemy == null || mob.distanceToSqr(enemy) >= 24 * 24) {
+            if (craftTicks > 0) {
+                mob.getNavigation().stop();
+                if (--craftTicks == 0) finishCraft(level);
+                return;
+            }
+        } else {
+            craftTicks = 0;
+            clearPlaced(level);
+        }
+        if (enemy != null && mob.distanceToSqr(enemy) < 24 * 24) {
+            BlockPos feet = mob.blockPosition();
+            travel(level, feet.offset(Integer.signum(feet.getX() - enemy.getBlockX()) * 12, 0,
+                    Integer.signum(feet.getZ() - enemy.getBlockZ()) * 12));
+            return;
+        }
+        if (age % 80 == 0) mob.heal(1); // 肉がなくても安全なら少しずつ回復
+        if (age >= nextCraft) { // 生肉があれば焼く
+            nextCraft = age + 40;
+            if (startCraft(level)) return;
+        }
+        if (craftTicks > 0 || beef + steak >= 4 || !hunt(level, true, 32)) mob.getNavigation().stop();
     }
 
     /** 敵が近ければ離れながら食べる。肉1個でハート4個分回復 */
     private void eat(ServerLevel level, LivingEntity enemy) {
-        mob.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(Items.COOKED_BEEF));
+        mob.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(steak > 0 ? Items.COOKED_BEEF : Items.BEEF));
         if (enemy != null && mob.distanceToSqr(enemy) < 144) {
             BlockPos feet = mob.blockPosition();
             travel(level, feet.offset(Integer.signum(feet.getX() - enemy.getBlockX()) * 8, 0,
@@ -317,8 +365,8 @@ public class Raider {
         } else mob.getNavigation().stop();
         if (eatTicks % 8 == 0) swingArm();
         if (--eatTicks == 0) {
-            steak--;
-            mob.heal(8);
+            if (steak > 0) { steak--; mob.heal(8); }
+            else if (beef > 0) { beef--; mob.heal(3); } // 生肉は回復が少ない
             equip(level);
         }
     }
@@ -355,7 +403,7 @@ public class Raider {
             } else if (mob.onGround()) pillar = null;
             return true;
         }
-        if (feet.getY() - towerY < 3) {
+        if (feet.getY() < towerTop(level, golem)) {
             if (!hasBlocks()) {
                 towerY = null;
                 return false;
@@ -387,18 +435,38 @@ public class Raider {
         return true;
     }
 
+    /** ゴーレムの位置と周りの段差より3ブロック高くする(最大6段) */
+    private int towerTop(ServerLevel level, LivingEntity golem) {
+        BlockPos feet = mob.blockPosition();
+        int ground = Math.max(towerY, golem.blockPosition().getY());
+        for (int dx = -3; dx <= 3; dx++) {
+            for (int dz = -3; dz <= 3; dz++) {
+                if (dx == 0 && dz == 0) continue;
+                for (int y = towerY + 3; y > ground; y--) {
+                    BlockPos q = new BlockPos(feet.getX() + dx, y - 1, feet.getZ() + dz);
+                    if (solid(level, q) && !solid(level, q.above())) {
+                        ground = y;
+                        break;
+                    }
+                }
+            }
+        }
+        return Math.min(ground + 3, towerY + 6);
+    }
+
     private boolean elite() { return id % 3 == 0; }
 
     private boolean fullyEquipped() {
         int need = elite() ? 2 : 1;
         for (int piece : armor) if (piece < need) return false;
+        if (inv[BUCKET] == 0) return false;
         if (zombie) return sword >= (elite() ? 4 : 3);
         return bow > 0 && inv[ARROW] >= 16 && (!elite() || power > 0);
     }
 
     /** 出撃前の準備。材料が見えなければ掘るか探しに行く */
     private void gather(ServerLevel level, BlockPos base) {
-        if (pick > 0 && beef + steak < 4 && huntCow(level)) return;
+        if (pick > 0 && beef + steak < 4 && hunt(level, true, 32)) return;
         if (resource != null) {
             if (level.getBlockState(resource).isAir()) resource = null;
             else if (++resourceTicks > 600) giveUp();
@@ -416,7 +484,7 @@ public class Raider {
             } else travel(level, resource);
             return;
         }
-        if (needsLeather() && huntCow(level)) return;
+        if (needsLeather() && hunt(level, false, 24)) return;
 
         boolean outOfWood = inv[LOG] == 0 && inv[PLANKS] < 4 && (inv[STICK] < 2 || inv[TABLE] == 0);
         if (!outOfWood) {
@@ -458,7 +526,7 @@ public class Raider {
         for (int a = 0; a < 4; a++) if (armor[a] == 0) need += ARMOR_COST[a];
         if (zombie && sword < 3) need += 2;
         if (elite() && pick < 3) need += 3;
-        if (elite() && inv[BUCKET] == 0) need += 3;
+        if (inv[BUCKET] == 0) need += 3;
         return inv[IRON] + inv[RAW_IRON] < need;
     }
 
@@ -484,17 +552,17 @@ public class Raider {
         return elite() && pick == 4 && inv[ENCHANTER] == 0 && inv[BOOK] == 0 && inv[PAPER] < 3 && inv[CANE] < 3;
     }
 
-    private boolean huntCow(ServerLevel level) {
+    private boolean hunt(ServerLevel level, boolean food, double radius) {
         // 落ちた革を先に拾いに行く
         var hides = level.getEntitiesOfClass(ItemEntity.class, mob.getBoundingBox().inflate(8),
-            e -> e.isAlive() && (e.getItem().is(Items.LEATHER) || e.getItem().is(Items.BEEF)
-                || e.getItem().is(Items.COOKED_BEEF)));
+            e -> e.isAlive() && (e.getItem().is(Items.LEATHER) || isRawMeat(e.getItem()) || isCookedMeat(e.getItem())));
         if (!hides.isEmpty()) {
             travel(level, hides.get(0).blockPosition());
             return true;
         }
-        var cows = level.getEntitiesOfClass(LivingEntity.class, mob.getBoundingBox().inflate(24),
-            e -> e.getType() == EntityTypes.COW && e.isAlive() && !e.isBaby());
+        var cows = level.getEntitiesOfClass(LivingEntity.class, mob.getBoundingBox().inflate(radius),
+            e -> (e.getType() == EntityTypes.COW || food && (e.getType() == EntityTypes.PIG || e.getType() == EntityTypes.SHEEP))
+                && e.isAlive() && !e.isBaby());
         if (cows.isEmpty()) return false;
         LivingEntity cow = cows.get(0);
         if (mob.distanceTo(cow) < 2.3) {
@@ -537,11 +605,19 @@ public class Raider {
         return false;
     }
 
+    private static boolean isRawMeat(ItemStack s) {
+        return s.is(Items.BEEF) || s.is(Items.PORKCHOP) || s.is(Items.MUTTON);
+    }
+
+    private static boolean isCookedMeat(ItemStack s) {
+        return s.is(Items.COOKED_BEEF) || s.is(Items.COOKED_PORKCHOP) || s.is(Items.COOKED_MUTTON);
+    }
+
     private void pickUp(ServerLevel level) {
         for (ItemEntity drop : level.getEntitiesOfClass(ItemEntity.class, mob.getBoundingBox().inflate(1.5), e -> e.isAlive())) {
             ItemStack stack = drop.getItem();
-            if (stack.is(Items.BEEF) || stack.is(Items.COOKED_BEEF)) {
-                if (stack.is(Items.BEEF)) beef += stack.getCount();
+            if (isRawMeat(stack) || isCookedMeat(stack)) {
+                if (isRawMeat(stack)) beef += stack.getCount();
                 else steak += stack.getCount();
                 drop.discard();
                 continue;
@@ -596,10 +672,12 @@ public class Raider {
     // ---------- 移動 ----------
 
     private void travel(ServerLevel level, BlockPos goal) {
+        openDoors(level);
         if (mob.isInWater()) {
             swim(goal);
             return;
         }
+        if (goal.getY() < mob.blockPosition().getY() - 3 && mob.onGround() && dropDown(level, goal)) return;
         if (age % 20 == 0) {
             if (mob.position().distanceTo(lastPos) < 1.0) stuckTicks = 80;
             lastPos = mob.position();
@@ -637,6 +715,39 @@ public class Raider {
         mob.setDeltaMovement(dx / flat * 0.2, up, dz / flat * 0.2);
     }
 
+    /** 目的地が下なら、水か耐えられる高さへ飛び降りる */
+    private boolean dropDown(ServerLevel level, BlockPos goal) {
+        BlockPos feet = mob.blockPosition();
+        // 落下ダメージ半分で、体力が6以上残る高さまで
+        int limit = inv[BUCKET] > 0 ? 64 : 3 + Math.max(0, (int) (2 * (mob.getHealth() - 6)));
+        Direction best = null;
+        double bestScore = Double.MAX_VALUE;
+        for (Direction d : Direction.Plane.HORIZONTAL) {
+            BlockPos side = feet.relative(d);
+            if (solid(level, side) || solid(level, side.above())) continue;
+            boolean water = false;
+            boolean ok = false;
+            int height = 0;
+            for (int i = 1; i <= 64; i++) {
+                BlockState state = level.getBlockState(side.below(i));
+                if (state.is(Blocks.LAVA)) break;
+                if (state.is(Blocks.WATER)) { water = true; ok = true; height = i; break; }
+                if (solid(level, side.below(i))) { height = i - 1; ok = height <= limit; break; }
+            }
+            if (!ok || height <= 3) continue;
+            double score = side.distSqr(goal) - (water ? 100000 : 0); // 水を優先
+            if (score < bestScore) {
+                bestScore = score;
+                best = d;
+            }
+        }
+        if (best == null) return false;
+        mob.getNavigation().stop();
+        stuckTicks = 0;
+        mob.setDeltaMovement(best.getStepX() * 0.25, mob.getDeltaMovement().y, best.getStepZ() * 0.25);
+        return true;
+    }
+
     /** 道がないとき: 掘る・積む・橋をかける・跳ぶ */
     private void forceStep(ServerLevel level, BlockPos goal) {
         mob.getNavigation().stop();
@@ -671,6 +782,7 @@ public class Raider {
         Direction dir = Math.abs(dx) > Math.abs(dz)
             ? (dx > 0 ? Direction.EAST : Direction.WEST)
             : (dz > 0 ? Direction.SOUTH : Direction.NORTH);
+        feet = BlockPos.containing(mob.getX(), mob.getY() + 0.5, mob.getZ());
         BlockPos front = feet.relative(dir);
 
         if (level.getBlockState(front).is(Blocks.COBWEB)) { mine(level, front); return; }
@@ -685,19 +797,19 @@ public class Raider {
             return;
         }
 
-        if (solid(level, front)) {
-            if (!solid(level, front.above()) && !solid(level, front.above(2)) && !solid(level, feet.above(2))) {
+        if (blocking(level, front)) {
+            if (!blocking(level, front.above()) && !blocking(level, front.above(2)) && !solid(level, feet.above(2))) {
                 mob.getJumpControl().jump();
                 move(front.above());
             } else if (solid(level, feet.above(2))) mine(level, feet.above(2));
-            else if (solid(level, front.above(2))) mine(level, front.above(2));
-            else if (solid(level, front.above())) mine(level, front.above());
+            else if (blocking(level, front.above(2))) mine(level, front.above(2));
+            else if (blocking(level, front.above())) mine(level, front.above());
             else mine(level, front);
             return;
         }
-        if (solid(level, front.above())) { mine(level, front.above()); return; }
+        if (blocking(level, front.above())) { mine(level, front.above()); return; }
 
-        if (!safeBelow(level, front)) {
+        if (!solid(level, front) && !safeBelow(level, front)) {
             if (hasBlocks()) {
                 place(level, front.below());
                 if (solid(level, front.below())) move(front);
@@ -729,6 +841,27 @@ public class Raider {
             if (state.is(Blocks.WATER) || solid(level, q)) return true;
         }
         return false;
+    }
+
+    /** 歩いて越えられない高さ(0.6より上)の障害物か。開いたドアは通れる扱い */
+    private boolean blocking(ServerLevel level, BlockPos p) {
+        BlockState state = level.getBlockState(p);
+        if (name(state).endsWith("_door") && state.getValue(BlockStateProperties.OPEN)) return false;
+        var shape = state.getCollisionShape(level, p);
+        return !shape.isEmpty() && p.getY() + shape.max(Direction.Axis.Y) - mob.getY() > 0.6;
+    }
+
+    /** 隣の閉じたドアを開ける(鉄のドアは手で開かないので対象外) */
+    private void openDoors(ServerLevel level) {
+        BlockPos feet = BlockPos.containing(mob.getX(), mob.getY() + 0.5, mob.getZ());
+        for (BlockPos p : new BlockPos[] {feet, feet.north(), feet.south(), feet.east(), feet.west()}) {
+            BlockState state = level.getBlockState(p);
+            String n = name(state);
+            if (n.endsWith("_door") && !n.equals("iron_door") && !state.getValue(BlockStateProperties.OPEN)) {
+                level.setBlockAndUpdate(p, state.setValue(BlockStateProperties.OPEN, true));
+                swingArm();
+            }
+        }
     }
 
     private void move(BlockPos p) {
@@ -915,6 +1048,37 @@ public class Raider {
         equip(level);
     }
 
+    private void removeWater(ServerLevel level) {
+        if (landingWater == null) return;
+        if (level.getBlockState(landingWater).is(Blocks.WATER)) level.setBlockAndUpdate(landingWater, Blocks.AIR.defaultBlockState());
+        landingWater = null;
+    }
+
+    /** 落下中、地面の直前で水を置き、着地したら回収する */
+    private void waterLanding(ServerLevel level) {
+        if (landingWater != null) {
+            if (mob.onGround() || mob.isInWater()) removeWater(level);
+            return;
+        }
+        if (inv[BUCKET] == 0 || mob.onGround() || mob.isInWater() || mob.fallDistance <= 3) return;
+        var box = mob.getBoundingBox();
+        int reach = (int) Math.ceil(-mob.getDeltaMovement().y) + 2;
+        for (int i = 0; i <= reach; i++) { // 体の四隅の下で、一番高い地面を探す
+            for (double x : new double[] {box.minX, box.maxX}) {
+                for (double z : new double[] {box.minZ, box.maxZ}) {
+                    BlockPos ground = BlockPos.containing(x, box.minY - i, z);
+                    if (!solid(level, ground)) continue;
+                    if (level.getBlockState(ground.above()).isAir()) {
+                        landingWater = ground.above();
+                        level.setBlockAndUpdate(landingWater, Blocks.WATER.defaultBlockState());
+                        swingArm();
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
     private void clearPlaced(ServerLevel level) {
         if (placedBlock == null) return;
         BlockState state = level.getBlockState(placedBlock);
@@ -986,9 +1150,9 @@ public class Raider {
         if (elite() && pick == 3 && has(DIAMOND, 3, STICK, 2)) return make(craft, DIAMOND, 3, STICK, 2, () -> pick = 4);
         if (axe < 2 && has(COBBLE, 3, STICK, 2)) return make(craft, COBBLE, 3, STICK, 2, () -> axe = 2);
 
-        // 6. バケツとエンチャント台 (精鋭のみ、最後)
+        // 6. 水バケツ(全員)とエンチャント台(精鋭のみ)
+        if (inv[BUCKET] == 0 && inv[IRON] >= 3) return make(craft, IRON, 3, IRON, 0, () -> inv[BUCKET]++);
         if (!elite()) return false;
-        if (inv[BUCKET] == 0 && pick >= 3 && inv[IRON] >= 3) return make(craft, IRON, 3, IRON, 0, () -> inv[BUCKET]++);
         if (inv[PAPER] < 3 && inv[CANE] >= 3) return make(craft, CANE, 3, CANE, 0, () -> inv[PAPER] += 3);
         if (inv[BOOK] == 0 && has(PAPER, 3, LEATHER, 1)) return make(craft, PAPER, 3, LEATHER, 1, () -> inv[BOOK]++);
         if (inv[ENCHANTER] == 0 && inv[OBSIDIAN] >= 4 && has(DIAMOND, 2, BOOK, 1))

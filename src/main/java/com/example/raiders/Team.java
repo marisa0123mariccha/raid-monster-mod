@@ -22,7 +22,7 @@ import net.minecraft.world.level.storage.LevelResource;
 /** 部隊全体の管理: 出現、撤退、常時読み込み、保存 */
 public class Team {
     static final int RESPAWN_TICKS = 20 * 30;
-    private static final int APPEAR_TICKS = 20 * 60 * 5;
+    private static final int APPEAR_TICKS = 20 * 60;
 
     private final List<Raider> raiders = new ArrayList<>();
     private final Set<Chunk> forced = new HashSet<>();
