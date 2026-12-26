@@ -1,5 +1,7 @@
 package com.example.raiders;
 
+import java.util.HashSet;
+import java.util.Set;
 import java.util.UUID;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -11,8 +13,6 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
-import net.minecraft.world.item.component.SwingAnimation;
-import net.minecraft.world.item.SwingAnimationType;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.EquipmentSlot;
@@ -24,6 +24,8 @@ import net.minecraft.world.entity.monster.zombie.Zombie;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.SwingAnimationType;
+import net.minecraft.world.item.component.SwingAnimation;
 import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.level.block.Block;
@@ -76,7 +78,10 @@ public class Raider {
     private int xp, age;
 
     // 一時的な状態
-    private BlockPos breaking, resource, skipped, pillar, placedBlock;
+    private BlockPos breaking, resource, pillar, placedBlock;
+    private final Set<BlockPos> skipped = new HashSet<>();
+    private boolean deployed; // 装備が揃って出撃中
+    private int nextCraft;
     private float progress;
     private int breakTicks, resourceTicks, craftTicks, cooldown, stuckTicks, turn;
     private Vec3 lastPos = Vec3.ZERO;
@@ -102,6 +107,7 @@ public class Raider {
         for (int n : new int[] {pick, axe, sword, bow, armor[0], armor[1], armor[2], armor[3],
                 sharpness, power, efficiency, protection, xp, age, respawnIn}) s.append(n).append(',');
         s.append(isAlive() ? mob.blockPosition().asLong() : savedPos != null ? savedPos.asLong() : 0L);
+        s.append(',').append(deployed ? 1 : 0);
         return s.toString();
     }
 
@@ -124,6 +130,7 @@ public class Raider {
         respawnIn = Integer.parseInt(s[i++]);
         long pos = Long.parseLong(s[i]);
         savedPos = pos == 0 ? null : BlockPos.of(pos);
+        deployed = i + 1 < s.length && s[i + 1].equals("1"); // 旧版の保存データには無い
     }
 
     // ---------- 出現と死亡 ----------
@@ -157,7 +164,9 @@ public class Raider {
         uuid = m.getUUID();
         savedPos = null;
         stuckTicks = craftTicks = 0;
-        breaking = resource = skipped = pillar = placedBlock = null;
+        breaking = resource = pillar = placedBlock = null;
+        skipped.clear();
+        nextCraft = 0;
         equip(level);
     }
 
@@ -182,6 +191,7 @@ public class Raider {
             armor[a] = 0;
         }
         pick = axe = sword = bow = sharpness = power = efficiency = protection = xp = age = 0;
+        deployed = false;
         for (EquipmentSlot slot : EquipmentSlot.values()) mob.setItemSlot(slot, ItemStack.EMPTY);
         mob = null;
         savedPos = null;
@@ -228,15 +238,21 @@ public class Raider {
         if (enemy == null || !enemy.isAlive() || enemy instanceof Zombie || enemy instanceof Skeleton
                 || mob.distanceToSqr(enemy) > 144)
             enemy = player;
-        double range = team.retreating ? 16 : 256;
-        if (enemy != null && mob.distanceToSqr(enemy) < range && mob.hasLineOfSight(enemy)) {
+        if (!zombie && inv[ARROW] == 0) deployed = false; // 矢切れは戻って作り直す
+        if (!deployed && fullyEquipped()) {
+            deployed = true;
+            resource = null;
+        }
+        // 準備中と撤退中は5ブロック以内の敵にだけ自衛する
+        double range = deployed && !team.retreating ? 16 : 5;
+        if (enemy != null && mob.distanceToSqr(enemy) <= range * range && mob.hasLineOfSight(enemy)) {
             clearPlaced(level);
             craftTicks = 0;
             stopBreaking(level);
             fight(level, enemy);
             return;
         }
-        if (team.retreating && feet.distSqr(base) > 24 * 24) {
+        if (team.retreating && feet.distSqr(base) > 24 * 24 && deployed) {
             stopBreaking(level);
             clearPlaced(level);
             craftTicks = 0;
@@ -252,79 +268,127 @@ public class Raider {
             if (--craftTicks == 0) finishCraft(level);
             return;
         }
-        if (age % 40 == id && startCraft(level)) return;
+        if (age >= nextCraft) {
+            nextCraft = age + 40;
+            if (startCraft(level)) return;
+        }
 
-        // 3体に1体は「精鋭」で、装備がそろうまで(最大20分)準備する。他は先に攻める
-        boolean elite = id % 3 == 0;
-        boolean armed = zombie ? sword >= 2 : bow > 0 && inv[ARROW] > 0;
-        boolean ready = elite
-            ? armed && (protection > 0 && armor[0] == 2 || age > 20 * 60 * 20)
-            : armed && age > 20 * 60 * 3 || age > 20 * 60 * 6;
-
-        if ((!ready || team.retreating) && gather(level)) return;
-        if (team.retreating) travel(level, base);
+        if (!deployed) gather(level, base);
+        else if (team.retreating) travel(level, base);
         else if (player != null) travel(level, player.blockPosition());
     }
 
-    private boolean gather(ServerLevel level) {
+    private boolean elite() { return id % 3 == 0; }
+
+    private boolean fullyEquipped() {
+        int need = elite() ? 2 : 1;
+        for (int piece : armor) if (piece < need) return false;
+        if (zombie) return sword >= (elite() ? 4 : 3);
+        return bow > 0 && inv[ARROW] >= 16 && (!elite() || power > 0);
+    }
+
+    /** 出撃前の準備。材料が見えなければ掘るか探しに行く */
+    private void gather(ServerLevel level, BlockPos base) {
         if (resource != null) {
-            BlockState state = level.getBlockState(resource);
-            if (state.isAir()) resource = null;
-            else if (++resourceTicks > 600) { skipped = resource; resource = null; } // 届かないので諦める
+            if (level.getBlockState(resource).isAir()) resource = null;
+            else if (++resourceTicks > 600) giveUp();
         }
         if (resource == null && age % 40 == 20) {
             resource = findResource(level);
             resourceTicks = 0;
         }
         if (resource != null) {
-            if (mob.position().distanceTo(Vec3.atCenterOf(resource)) < 4.0) {
-                BlockState state = level.getBlockState(resource);
-                if (state.is(Blocks.LAVA)) { // 水をかけて黒曜石にする
+            if (mob.getEyePosition().distanceTo(Vec3.atCenterOf(resource)) < 4.5) {
+                if (level.getBlockState(resource).is(Blocks.LAVA)) { // 水をかけて黒曜石にする
                     level.setBlockAndUpdate(resource, Blocks.OBSIDIAN.defaultBlockState());
-                    mob.swing(InteractionHand.MAIN_HAND, new SwingAnimation(SwingAnimationType.WHACK, 6));
+                    swingArm();
                 } else mine(level, resource);
             } else travel(level, resource);
-            return true;
+            return;
         }
-        if (needsLeather() && huntCow(level)) return true;
-        if (pick >= 3 && (needsDiamond() || pick == 4 && inv[LAPIS] < 3)) {
-            digDown(level);
-            return true;
+        if (needsLeather() && huntCow(level)) return;
+
+        boolean outOfWood = inv[LOG] == 0 && inv[PLANKS] < 4 && (inv[STICK] < 2 || inv[TABLE] == 0);
+        if (!outOfWood) {
+            Integer depth = miningDepth();
+            if (depth != null) {
+                digDown(level, depth);
+                return;
+            }
         }
-        if (needsLeather() || needsCane()) { // 牛やサトウキビを探して歩き回る
-            double a = (id + age / 1200) * 1.3;
-            BlockPos p = mob.blockPosition();
-            int x = p.getX() + (int) (Math.cos(a) * 24);
-            int z = p.getZ() + (int) (Math.sin(a) * 24);
-            travel(level, new BlockPos(x, level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z), z));
-            return true;
+        // 拠点の周りを探す(時間がたつほど遠くまで)
+        double angle = (id + age / 600) * 1.3;
+        int radius = 24 + Math.min(72, age / 1200 * 8);
+        int x = base.getX() + (int) (Math.cos(angle) * radius);
+        int z = base.getZ() + (int) (Math.sin(angle) * radius);
+        travel(level, new BlockPos(x, level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z), z));
+    }
+
+    private void giveUp() {
+        if (skipped.size() > 64) skipped.clear();
+        skipped.add(resource);
+        resource = null;
+    }
+
+    /** 掘りに行く高さ。掘る必要がなければ null */
+    private Integer miningDepth() {
+        if (pick == 0) return null;
+        int here = mob.blockPosition().getY();
+        if (inv[COBBLE] < (inv[FURNACE] == 0 ? 11 : 3)) return here - 3;
+        if (pick < 2) return null;
+        if (elite() && pick >= 3) {
+            if (needsDiamond() || needsObsidian()) return -52;
+            if (needsLapis()) return 0;
         }
-        return false;
+        return needsIron() ? 16 : null;
+    }
+
+    private boolean needsIron() {
+        int need = 0;
+        for (int a = 0; a < 4; a++) if (armor[a] == 0) need += ARMOR_COST[a];
+        if (zombie && sword < 3) need += 2;
+        if (elite() && pick < 3) need += 3;
+        if (elite() && inv[BUCKET] == 0) need += 3;
+        return inv[IRON] + inv[RAW_IRON] < need;
+    }
+
+    private boolean needsObsidian() {
+        return elite() && pick == 4 && inv[ENCHANTER] == 0 && inv[OBSIDIAN] < 4;
+    }
+
+    private boolean needsLapis() {
+        return elite() && pick == 4 && inv[LAPIS] < 3 && (zombie ? sharpness == 0 : power == 0);
     }
 
     private boolean needsDiamond() {
+        if (!elite()) return false;
         return pick < 4 || (zombie && sword < 4) || armor[0] < 2 || armor[1] < 2 || armor[2] < 2 || armor[3] < 2
             || (inv[ENCHANTER] == 0 && inv[DIAMOND] < 2);
     }
 
     private boolean needsLeather() {
-        return pick == 4 && inv[ENCHANTER] == 0 && inv[BOOK] == 0 && inv[LEATHER] == 0;
+        return elite() && pick == 4 && inv[ENCHANTER] == 0 && inv[BOOK] == 0 && inv[LEATHER] == 0;
     }
 
     private boolean needsCane() {
-        return pick == 4 && inv[ENCHANTER] == 0 && inv[BOOK] == 0 && inv[PAPER] < 3 && inv[CANE] < 3;
+        return elite() && pick == 4 && inv[ENCHANTER] == 0 && inv[BOOK] == 0 && inv[PAPER] < 3 && inv[CANE] < 3;
     }
 
     private boolean huntCow(ServerLevel level) {
+        // 落ちた革を先に拾いに行く
+        var hides = level.getEntitiesOfClass(ItemEntity.class, mob.getBoundingBox().inflate(8),
+            e -> e.isAlive() && e.getItem().is(Items.LEATHER));
+        if (!hides.isEmpty()) {
+            travel(level, hides.get(0).blockPosition());
+            return true;
+        }
         var cows = level.getEntitiesOfClass(LivingEntity.class, mob.getBoundingBox().inflate(24),
             e -> e.getType() == EntityTypes.COW && e.isAlive());
         if (cows.isEmpty()) return false;
         LivingEntity cow = cows.get(0);
         if (mob.distanceTo(cow) < 2.3) {
             if (cooldown == 0) {
-                mob.swing(InteractionHand.MAIN_HAND, new SwingAnimation(SwingAnimationType.WHACK, 6));
-                mob.doHurtTarget(level, cow);
-                cooldown = 20;
+                attack(level, cow);
                 if (!cow.isAlive()) xp += 2;
             }
         } else travel(level, cow.blockPosition());
@@ -332,11 +396,11 @@ public class Raider {
     }
 
     /** 階段状に掘り下げ、深い所では横に掘り進む */
-    private void digDown(ServerLevel level) {
+    private void digDown(ServerLevel level, int depth) {
         BlockPos feet = mob.blockPosition();
         Direction dir = Direction.from2DDataValue((id + turn) % 4);
         BlockPos front = feet.relative(dir);
-        boolean deep = feet.getY() <= -52;
+        boolean deep = feet.getY() <= depth;
         BlockPos[] way = deep ? new BlockPos[] {front.above(), front}
                               : new BlockPos[] {front.above(), front, front.below()};
         BlockPos under = deep ? front.below() : front.below(2);
@@ -392,13 +456,24 @@ public class Raider {
             }
         } else if (dist < 2.3) {
             if (cooldown == 0) {
-                mob.swing(InteractionHand.MAIN_HAND, new SwingAnimation(SwingAnimationType.WHACK, 6));
-                mob.doHurtTarget(level, enemy);
-                cooldown = 20;
+                attack(level, enemy);
             }
         } else {
             travel(level, enemy.blockPosition());
         }
+    }
+
+    /** 装備の反映を待たず、剣のランクからダメージを直接与える */
+    private void attack(ServerLevel level, LivingEntity target) {
+        float damage = 3 + sword; // 素手3 木4 石5 鉄6 ダイヤ7
+        if (sword > 0 && sharpness > 0) damage += 1.0F + 0.5F * (sharpness - 1);
+        swingArm();
+        target.hurtServer(level, level.damageSources().mobAttack(mob), damage);
+        cooldown = 20;
+    }
+
+    private void swingArm() {
+        mob.swing(InteractionHand.MAIN_HAND, new SwingAnimation(SwingAnimationType.WHACK, 6));
     }
 
     // ---------- 移動 ----------
@@ -449,7 +524,7 @@ public class Raider {
             else if (mob.onGround() && hasBlocks()) {
                 pillar = feet;
                 mob.getJumpControl().jump();
-            } else if (!hasBlocks()) mine(level, feet.below());
+            } else if (!hasBlocks() && resource != null) giveUp();
             return;
         }
         if (under && dy < -1) {
@@ -562,7 +637,7 @@ public class Raider {
         mob.getNavigation().stop();
         mob.setItemSlot(EquipmentSlot.MAINHAND, best);
         mob.getLookControl().setLookAt(p.getX() + 0.5, p.getY() + 0.5, p.getZ() + 0.5);
-        if (breakTicks++ % 5 == 0) mob.swing(InteractionHand.MAIN_HAND, new SwingAnimation(SwingAnimationType.WHACK, 6));
+        if (breakTicks++ % 5 == 0) swingArm();
         progress += hardness == 0 ? 1 : speed / hardness / (correct ? 30 : 100);
         level.destroyBlockProgress(mob.getId(), p, Math.min(9, (int) (progress * 10)));
         if (progress < 1) return;
@@ -607,17 +682,17 @@ public class Raider {
         else if (inv[PLANKS] > 0) { inv[PLANKS]--; block = Blocks.OAK_PLANKS; }
         else return;
         level.setBlockAndUpdate(p, block.defaultBlockState());
-        mob.swing(InteractionHand.MAIN_HAND, new SwingAnimation(SwingAnimationType.WHACK, 6));
+        swingArm();
     }
 
     private BlockPos findResource(ServerLevel level) {
-        boolean wood = inv[LOG] < 6;
+        boolean wood = inv[LOG] < 8;
         boolean stone = pick >= 1 && inv[COBBLE] < 24;
-        boolean iron = pick >= 2 && inv[RAW_IRON] + inv[IRON] < 32;
+        boolean iron = pick >= 2 && needsIron();
         boolean coal = pick >= 1 && inv[COAL] < 16;
         boolean diamond = pick >= 3 && needsDiamond();
-        boolean lapis = pick >= 3 && inv[LAPIS] < 3;
-        boolean obsidian = pick == 4 && inv[ENCHANTER] == 0 && inv[OBSIDIAN] < 4;
+        boolean lapis = needsLapis();
+        boolean obsidian = needsObsidian();
         boolean cane = needsCane();
         boolean dirt = inv[DIRT] < 16;
         BlockPos center = mob.blockPosition();
@@ -625,7 +700,7 @@ public class Raider {
         double bestScore = Double.MAX_VALUE;
         for (BlockPos p : BlockPos.betweenClosed(center.offset(-12, -6, -12), center.offset(12, 6, 12))) {
             BlockState state = level.getBlockState(p);
-            if (state.isAir() || p.equals(skipped)) continue;
+            if (state.isAir() || skipped.contains(p)) continue;
             String n = name(state);
             int penalty;
             if (diamond && n.endsWith("diamond_ore")) penalty = -200;
@@ -669,13 +744,17 @@ public class Raider {
                 return true;
             }
         }
+        // 狭い坑道などで置き場所がなければ、その場で作る
+        if (enchant) enchant(true);
+        else nextRecipe(level, true);
+        equip(level);
         return false;
     }
 
     private void finishCraft(ServerLevel level) {
         if (level.getBlockState(placedBlock).is(Blocks.ENCHANTING_TABLE)) enchant(true);
         else if (level.getBlockState(placedBlock).is(Blocks.CRAFTING_TABLE)) nextRecipe(level, true);
-        mob.swing(InteractionHand.MAIN_HAND, new SwingAnimation(SwingAnimationType.WHACK, 6));
+        swingArm();
         clearPlaced(level);
         equip(level);
     }
@@ -711,35 +790,43 @@ public class Raider {
     }
 
     private boolean nextRecipe(ServerLevel level, boolean craft) {
+        // 1. 最初の道具とかまど
         if (pick == 0) return make(craft, PLANKS, 3, STICK, 2, () -> pick = 1);
         if (pick == 1 && has(COBBLE, 3, STICK, 2)) return make(craft, COBBLE, 3, STICK, 2, () -> pick = 2);
+        if (inv[FURNACE] == 0 && inv[COBBLE] >= 8) return make(craft, COBBLE, 8, COBBLE, 0, () -> inv[FURNACE]++);
+
+        // 2. 武器 (ダイヤ > 鉄 > 石)
+        if (elite() && zombie && sword < 4 && has(DIAMOND, 2, STICK, 1))
+            return make(craft, DIAMOND, 2, STICK, 1, () -> { sword = 4; sharpness = 0; });
+        if (zombie && sword < 3 && has(IRON, 2, STICK, 1)) return make(craft, IRON, 2, STICK, 1, () -> sword = 3);
         if (zombie && sword < 2 && has(COBBLE, 2, STICK, 1)) return make(craft, COBBLE, 2, STICK, 1, () -> sword = 2);
         if (!zombie && bow == 0 && has(STICK, 3, PLANKS, 3)) return make(craft, STICK, 3, PLANKS, 3, () -> bow = 1);
         if (!zombie && bow > 0 && inv[ARROW] < 16 && has(COBBLE, 1, STICK, 1))
             return make(craft, COBBLE, 1, STICK, 1, () -> inv[ARROW] += 4);
-        if (axe < 2 && has(COBBLE, 3, STICK, 2)) return make(craft, COBBLE, 3, STICK, 2, () -> axe = 2);
-        if (inv[FURNACE] == 0 && inv[COBBLE] >= 8) return make(craft, COBBLE, 8, COBBLE, 0, () -> inv[FURNACE]++);
-        if (inv[FURNACE] > 0 && inv[RAW_IRON] > 0 && (inv[COAL] > 0 || inv[PLANKS] > 0)) {
-            int fuel = inv[COAL] > 0 ? COAL : PLANKS;
-            return make(craft, RAW_IRON, 1, fuel, 1, () -> inv[IRON]++);
-        }
-        if (pick == 2 && has(IRON, 3, STICK, 2)) return make(craft, IRON, 3, STICK, 2, () -> pick = 3);
 
-        // ダイヤ装備を優先し、足りなければ鉄
-        if (pick == 3 && has(DIAMOND, 3, STICK, 2)) return make(craft, DIAMOND, 3, STICK, 2, () -> pick = 4);
-        if (pick == 4 && zombie && sword < 4 && has(DIAMOND, 2, STICK, 1))
-            return make(craft, DIAMOND, 2, STICK, 1, () -> { sword = 4; sharpness = 0; });
-        if (zombie && sword < 3 && has(IRON, 2, STICK, 1)) return make(craft, IRON, 2, STICK, 1, () -> sword = 3);
-        if (inv[BUCKET] == 0 && pick >= 3 && inv[IRON] >= 3) return make(craft, IRON, 3, IRON, 0, () -> inv[BUCKET]++);
+        // 3. 防具4部位 (精鋭はダイヤ優先)
         for (int i = 0; i < 4; i++) {
             final int a = i;
-            if (pick == 4 && armor[a] < 2 && inv[DIAMOND] >= ARMOR_COST[a])
+            if (elite() && armor[a] < 2 && inv[DIAMOND] >= ARMOR_COST[a])
                 return make(craft, DIAMOND, ARMOR_COST[a], DIAMOND, 0, () -> { armor[a] = 2; if (a == 0) protection = 0; });
             if (armor[a] == 0 && inv[IRON] >= ARMOR_COST[a])
                 return make(craft, IRON, ARMOR_COST[a], IRON, 0, () -> armor[a] = 1);
         }
 
-        // エンチャント台の準備
+        // 4. 精錬
+        if (inv[FURNACE] > 0 && inv[RAW_IRON] > 0 && (inv[COAL] > 0 || inv[PLANKS] > 0)) {
+            int fuel = inv[COAL] > 0 ? COAL : PLANKS;
+            return make(craft, RAW_IRON, 1, fuel, 1, () -> inv[IRON]++);
+        }
+
+        // 5. 道具 (精鋭はダイヤを掘るために鉄ツルハシが必要)
+        if (elite() && pick == 2 && has(IRON, 3, STICK, 2)) return make(craft, IRON, 3, STICK, 2, () -> pick = 3);
+        if (elite() && pick == 3 && has(DIAMOND, 3, STICK, 2)) return make(craft, DIAMOND, 3, STICK, 2, () -> pick = 4);
+        if (axe < 2 && has(COBBLE, 3, STICK, 2)) return make(craft, COBBLE, 3, STICK, 2, () -> axe = 2);
+
+        // 6. バケツとエンチャント台 (精鋭のみ、最後)
+        if (!elite()) return false;
+        if (inv[BUCKET] == 0 && pick >= 3 && inv[IRON] >= 3) return make(craft, IRON, 3, IRON, 0, () -> inv[BUCKET]++);
         if (inv[PAPER] < 3 && inv[CANE] >= 3) return make(craft, CANE, 3, CANE, 0, () -> inv[PAPER] += 3);
         if (inv[BOOK] == 0 && has(PAPER, 3, LEATHER, 1)) return make(craft, PAPER, 3, LEATHER, 1, () -> inv[BOOK]++);
         if (inv[ENCHANTER] == 0 && inv[OBSIDIAN] >= 4 && has(DIAMOND, 2, BOOK, 1))
