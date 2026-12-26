@@ -37,6 +37,10 @@ public class Team {
         return server.getWorldPath(LevelResource.ROOT).resolve("raiders.properties");
     }
 
+    boolean hasEnchanter() { return raiders.stream().anyMatch(Raider::hasEnchanter); }
+
+    boolean enchanterNear(BlockPos p) { return raiders.stream().anyMatch(r -> r.lendsEnchanter(p)); }
+
     void load(MinecraftServer server) {
         raiders.clear();
         forced.clear();
