@@ -12,6 +12,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.Difficulty;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySpawnReason;
@@ -182,7 +183,7 @@ public class Raider {
         m.addTag(TAG);
         m.setPersistenceRequired();
         m.getAttribute(Attributes.FALL_DAMAGE_MULTIPLIER).setBaseValue(0.5); // 落下ダメージ半分
-        m.getAttribute(Attributes.MOVEMENT_SPEED).setBaseValue(0.36); // プレイヤーのダッシュ相当
+        m.getAttribute(Attributes.MOVEMENT_SPEED).setBaseValue(0.32); // プレイヤーの歩き相当
         m.setCanPickUpLoot(false);
         m.setCustomName(Component.literal((zombie ? "襲撃ゾンビ " : "襲撃スケルトン ") + (id + 1)));
         if (!level.addFreshEntity(m)) return;
@@ -678,24 +679,21 @@ public class Raider {
         float damage = 3 + sword; // 素手3 木4 石5 鉄6 ダイヤ7
         if (sword > 0 && sharpness > 0) damage += 1.0F + 0.5F * (sharpness - 1);
         swingArm();
-        float before = target.getHealth() + target.getAbsorptionAmount();
-        target.hurtServer(level, level.damageSources().mobAttack(mob), damage);
-        if (target instanceof ServerPlayer) { // 確認用の表示
-            float lost = before - target.getHealth() - target.getAbsorptionAmount();
-            level.getServer().getPlayerList().broadcastSystemMessage(Component.literal(
-                "[確認] " + (zombie ? "ゾンビ" : "スケルトン") + (id + 1) + " 剣ランク" + sword
-                + " 攻撃力" + damage + " → 減った体力" + lost + "(2でハート1個)"), false);
+        if (target instanceof ServerPlayer) { // 難易度で増減する分を打ち消し、表の値どおりにする
+            if (level.getDifficulty() == Difficulty.EASY) damage = (damage - 1) * 2;
+            else if (level.getDifficulty() == Difficulty.HARD) damage /= 1.5F;
         }
-        cooldown = sword > 0 ? 13 : 5; // 剣は1秒に約1.6回、素手は4回
+        target.hurtServer(level, level.damageSources().mobAttack(mob), damage);
+        cooldown = sword > 0 ? 19 : 11; // 剣は約0.95秒、素手は約0.55秒
     }
 
-    /** プレイヤーと同じく、目の位置から3ブロック以内 */
+    /** 目の位置から2.65ブロック以内 */
     private boolean reaches(LivingEntity t) {
         var box = t.getBoundingBox();
         Vec3 eye = mob.getEyePosition();
         Vec3 near = new Vec3(Math.max(box.minX, Math.min(eye.x, box.maxX)),
             Math.max(box.minY, Math.min(eye.y, box.maxY)), Math.max(box.minZ, Math.min(eye.z, box.maxZ)));
-        return eye.distanceTo(near) <= 3 && mob.hasLineOfSight(t);
+        return eye.distanceTo(near) <= 2.65 && mob.hasLineOfSight(t);
     }
 
     private void swingArm() {
@@ -750,7 +748,7 @@ public class Raider {
         if (mob.horizontalCollision) up = 0.35; // 岸や段差をよじ登る
         else if (mob.isUnderWater()) up = 0.12;
         mob.getLookControl().setLookAt(goal.getX() + 0.5, mob.getEyeY(), goal.getZ() + 0.5);
-        mob.setDeltaMovement(dx / flat * 0.25, up, dz / flat * 0.25);
+        mob.setDeltaMovement(dx / flat * 0.2, up, dz / flat * 0.2);
     }
 
     /** 目的地が下なら、水か耐えられる高さへ飛び降りる */
@@ -922,7 +920,7 @@ public class Raider {
     /** 体力が少ないとき、周りと頭の上をブロックで囲う。積んでいる間は true */
     private boolean buildShelter(ServerLevel level, LivingEntity enemy) {
         if (shelter == null) {
-            if (enemy == null || mob.distanceToSqr(enemy) > 100 || !mob.onGround()
+            if (beef + steak == 0 || enemy == null || mob.distanceToSqr(enemy) > 100 || !mob.onGround()
                     || inv[DIRT] + inv[COBBLE] + inv[PLANKS] < 9) return false;
             shelter = BlockPos.containing(mob.getX(), mob.getY() + 0.5, mob.getZ());
             mob.snapTo(shelter.getX() + 0.5, mob.getY(), shelter.getZ() + 0.5, mob.getYRot(), 0);
@@ -931,6 +929,10 @@ public class Raider {
             craftTicks = eatTicks = 0;
             towerY = null;
             pillar = door = null;
+        }
+        if (beef + steak == 0 && eatTicks == 0) { // 食料が尽きたら囲いを出て逃げる
+            shelter = null;
+            return false;
         }
         if (mob.distanceToSqr(Vec3.atBottomCenterOf(shelter)) > 2) {
             shelter = null;
@@ -1123,8 +1125,7 @@ public class Raider {
             return;
         }
         if (speed > 1 && efficiency > 0) speed += efficiency * efficiency + 1;
-        if (mob.isInWater()) speed /= 5;
-        if (!mob.onGround()) speed /= 5;
+        if (mob.isUnderWater()) speed /= 5; // 顔まで沈んでいる時だけ遅くする(空中の減速はなし)
 
         mob.getNavigation().stop();
         mob.setItemSlot(EquipmentSlot.MAINHAND, best);
