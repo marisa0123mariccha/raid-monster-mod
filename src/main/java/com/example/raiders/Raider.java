@@ -27,6 +27,7 @@ import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.skeleton.Skeleton;
 import net.minecraft.world.entity.monster.zombie.Zombie;
+import net.minecraft.world.entity.projectile.arrow.Arrow;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -59,6 +60,7 @@ public class Raider {
     private static final Item[] PICKS = {null, Items.WOODEN_PICKAXE, Items.STONE_PICKAXE, Items.IRON_PICKAXE, Items.DIAMOND_PICKAXE};
     private static final Item[] AXES = {null, Items.WOODEN_AXE, Items.STONE_AXE, Items.IRON_AXE, Items.DIAMOND_AXE};
     private static final Item[] SWORDS = {null, Items.WOODEN_SWORD, Items.STONE_SWORD, Items.IRON_SWORD, Items.DIAMOND_SWORD};
+    private static final Item[] SHOVELS = {null, Items.WOODEN_SHOVEL, Items.STONE_SHOVEL, Items.IRON_SHOVEL, Items.DIAMOND_SHOVEL};
     // 防具 [部位][段階: 0なし 1鉄 2ダイヤ]
     private static final EquipmentSlot[] SLOTS = {EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.HEAD, EquipmentSlot.FEET};
     private static final Item[][] ARMOR = {
@@ -89,6 +91,8 @@ public class Raider {
     private BlockPos stepTarget; // ジャンプで乗ろうとしている場所
     private double prevX, prevZ, moveX, moveZ; // 直近の移動(ダッシュ攻撃の判定)
     private int movedAt = -100;
+    private double aimX, aimZ, aimVX, aimVZ; // 相手の位置と速度
+    private int aimedAt = -100;
     private static long lastDashHit; // 部隊全体で最後にダッシュ攻撃した時刻
     private int xp, age;
 
@@ -227,7 +231,7 @@ public class Raider {
             inv[i] = 0;
         }
         for (ItemStack stack : new ItemStack[] {tool(level, PICKS, pick), tool(level, AXES, axe),
-                tool(level, SWORDS, sword), bowStack(level)})
+                tool(level, SHOVELS, pick), tool(level, SWORDS, sword), bowStack(level)})
             if (!stack.isEmpty()) Block.popResource(level, at, stack);
         for (int a = 0; a < 4; a++) {
             ItemStack stack = armorStack(level, a);
@@ -454,10 +458,11 @@ public class Raider {
             return true;
         }
         mob.getLookControl().setLookAt(golem, 30, 30);
+        watch(golem);
         if (!zombie && bow > 0 && inv[ARROW] > 0) {
             mob.setItemSlot(EquipmentSlot.MAINHAND, bowStack(level));
             if (cooldown == 0) {
-                ((Skeleton) mob).performRangedAttack(golem, 1.0F);
+                shoot(level, golem);
                 inv[ARROW]--;
                 cooldown = 20; // 弓を引き切る時間
             }
@@ -579,11 +584,11 @@ public class Raider {
     }
 
     private boolean needsLeather() {
-        return elite() && pick == 4 && inv[ENCHANTER] == 0 && inv[BOOK] == 0 && inv[LEATHER] == 0;
+        return false; // エンチャント台に本(革)は不要にした
     }
 
     private boolean needsCane() {
-        return elite() && pick == 4 && inv[ENCHANTER] == 0 && inv[BOOK] == 0 && inv[PAPER] < 3 && inv[CANE] < 3;
+        return false; // サトウキビも不要
     }
 
     private boolean hunt(ServerLevel level, boolean food, double radius) {
@@ -669,6 +674,7 @@ public class Raider {
     // ---------- 戦闘 ----------
 
     private void fight(ServerLevel level, LivingEntity enemy) {
+        watch(enemy);
         mob.setTarget(enemy);
         mob.getLookControl().setLookAt(enemy, 30, 30);
         double dist = mob.distanceTo(enemy);
@@ -677,7 +683,7 @@ public class Raider {
         if (shooting) {
             mob.getNavigation().stop();
             if (cooldown == 0) {
-                ((Skeleton) mob).performRangedAttack(enemy, 1.0F);
+                shoot(level, enemy);
                 inv[ARROW]--;
                 cooldown = (int) Math.max(10, Math.min(30, dist * 2)); // 近いほど連射
             }
@@ -689,6 +695,35 @@ public class Raider {
             if (open) rush(level, enemy);
             else if (!reaches(enemy)) travel(level, enemy.blockPosition());
         }
+    }
+
+    /** 相手の速度を位置の変化から調べる */
+    private void watch(LivingEntity target) {
+        if (age - aimedAt == 1) {
+            aimVX = (aimVX + target.getX() - aimX) / 2;
+            aimVZ = (aimVZ + target.getZ() - aimZ) / 2;
+        } else aimVX = aimVZ = 0;
+        aimX = target.getX();
+        aimZ = target.getZ();
+        aimedAt = age;
+    }
+
+    /** 矢が届くまでの相手の移動と落下を計算し、ブレなしで撃つ */
+    private void shoot(ServerLevel level, LivingEntity target) {
+        Arrow arrow = new Arrow(level, mob, new ItemStack(Items.ARROW), bowStack(level));
+        for (int t = 1; t <= 60; t++) {
+            double f = (1 - Math.pow(0.99, t)) / 0.01; // 空気抵抗
+            double vx = (target.getX() + aimVX * t - arrow.getX()) / f;
+            double vy = (target.getY(0.5) - arrow.getY() + 5 * (t - f)) / f; // 重力
+            double vz = (target.getZ() + aimVZ * t - arrow.getZ()) / f;
+            double speed = Math.sqrt(vx * vx + vy * vy + vz * vz);
+            if (speed <= 1.6 || t == 60) {
+                arrow.shoot(vx, vy, vz, (float) Math.min(speed, 1.6), 0);
+                break;
+            }
+        }
+        level.addFreshEntity(arrow);
+        level.playSound(null, mob.getX(), mob.getY(), mob.getZ(), SoundEvents.SKELETON_SHOOT, SoundSource.HOSTILE, 1.0F, 1.0F);
     }
 
     /** 殴った直後は少し下がり、次の攻撃の前に踏み込む */
@@ -1164,7 +1199,8 @@ public class Raider {
         // 持っている道具から一番速いものを選ぶ
         ItemStack best = ItemStack.EMPTY;
         float speed = 1;
-        for (ItemStack stack : new ItemStack[] {tool(level, PICKS, pick), tool(level, AXES, axe), tool(level, SWORDS, sword)}) {
+        for (ItemStack stack : new ItemStack[] {tool(level, PICKS, pick), tool(level, AXES, Math.max(axe, pick)),
+                tool(level, SHOVELS, pick), tool(level, SWORDS, sword)}) {
             if (!stack.isEmpty() && stack.getDestroySpeed(state) > speed) {
                 speed = stack.getDestroySpeed(state);
                 best = stack;
@@ -1421,7 +1457,7 @@ public class Raider {
         }
 
         // 5. 道具 (精鋭はダイヤを掘るために鉄ツルハシが必要)
-        if (elite() && pick == 2 && has(IRON, 3, STICK, 2)) return make(craft, IRON, 3, STICK, 2, () -> pick = 3);
+        if (pick == 2 && has(IRON, 3, STICK, 2)) return make(craft, IRON, 3, STICK, 2, () -> pick = 3);
         if (elite() && pick == 3 && has(DIAMOND, 3, STICK, 2)) return make(craft, DIAMOND, 3, STICK, 2, () -> pick = 4);
         if (axe < 2 && has(COBBLE, 3, STICK, 2)) return make(craft, COBBLE, 3, STICK, 2, () -> axe = 2);
 
@@ -1430,8 +1466,8 @@ public class Raider {
         if (!elite()) return false;
         if (inv[PAPER] < 3 && inv[CANE] >= 3) return make(craft, CANE, 3, CANE, 0, () -> inv[PAPER] += 3);
         if (inv[BOOK] == 0 && has(PAPER, 3, LEATHER, 1)) return make(craft, PAPER, 3, LEATHER, 1, () -> inv[BOOK]++);
-        if (inv[ENCHANTER] == 0 && inv[OBSIDIAN] >= 4 && has(DIAMOND, 2, BOOK, 1))
-            return make(craft, DIAMOND, 2, BOOK, 1, () -> { inv[OBSIDIAN] -= 4; inv[ENCHANTER]++; });
+        if (inv[ENCHANTER] == 0 && has(DIAMOND, 2, OBSIDIAN, 4))
+            return make(craft, DIAMOND, 2, OBSIDIAN, 4, () -> inv[ENCHANTER]++);
         return false;
     }
 
