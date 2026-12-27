@@ -6,16 +6,20 @@ import java.io.Writer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.UUID;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.Difficulty;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.storage.LevelResource;
 
@@ -31,7 +35,11 @@ public class Team {
     private int threshold = 3;
     boolean retreating;
 
-    private record Chunk(int x, int z) {}
+    private record Chunk(int dim, int x, int z) {}
+    private record Spot(int dim, BlockPos pos) {}
+    private record Gate(BlockPos from, BlockPos to) {}
+    private final Map<UUID, Spot> lastSpots = new HashMap<>(); // 各プレイヤーの直前の場所
+    private final Map<Integer, Gate> gates = new HashMap<>(); // 次元を移動した場所
 
     private static Path file(MinecraftServer server) {
         return server.getWorldPath(LevelResource.ROOT).resolve("raiders.properties");
@@ -44,6 +52,8 @@ public class Team {
     void load(MinecraftServer server) {
         raiders.clear();
         forced.clear();
+        lastSpots.clear();
+        gates.clear();
         base = null;
         elapsed = 0;
         retreating = false;
@@ -60,8 +70,8 @@ public class Team {
         retreating = Boolean.parseBoolean(data.getProperty("retreating", "false"));
         if (!data.containsKey("base")) return;
         base = BlockPos.of(Long.parseLong(data.getProperty("base")));
-        for (int i = 0; i < 15; i++) {
-            Raider r = new Raider(this, i, i < 10);
+        for (int i = 0; i < 16; i++) {
+            Raider r = new Raider(this, i, i < 10 || i == 15);
             r.load(data.getProperty("r" + i));
             raiders.add(r);
         }
@@ -85,8 +95,8 @@ public class Team {
 
     void stop(MinecraftServer server) {
         save(server);
-        for (Raider r : raiders) r.discard(server.overworld());
-        for (Chunk c : forced) server.overworld().setChunkForced(c.x(), c.z(), false);
+        for (Raider r : raiders) r.discard(world(server, r.dim()));
+        for (Chunk c : forced) world(server, c.dim()).setChunkForced(c.x(), c.z(), false);
         forced.clear();
         raiders.clear();
     }
@@ -101,9 +111,20 @@ public class Team {
             if (!appear(level, players)) return;
             say(server, "どこかで何かが動き出した…");
         }
-        ServerPlayer target = nearestPlayer(level, players);
-        if (elapsed % 10 == 0) updateChunks(level);
-        for (Raider r : raiders) r.tick(level, target, base);
+        trackPlayers(server, players);
+        if (elapsed % 10 == 0) updateChunks(server);
+        for (Raider r : raiders) {
+            ServerLevel here = world(server, r.dim());
+            ServerPlayer target = nearestPlayer(here, players);
+            r.tick(here, target, base);
+            if (target == null && r.isDeployed() && !retreating) chase(server, here, r, players);
+            else r.stopFollowing();
+        }
+        if (elapsed % 100 == 0 && raiders.size() == 16) { // 5秒ごとに資材を配る。精鋭が先
+            Raider miner = raiders.get(15);
+            for (int i = 0; i < 15; i += 3) miner.supply(raiders.get(i));
+            for (int i = 0; i < 15; i++) miner.supply(raiders.get(i));
+        }
         updateRetreat(server, level);
         if (elapsed % 1200 == 0) save(server);
     }
@@ -116,13 +137,13 @@ public class Team {
         int z = player.getBlockZ() + (int) (Math.sin(angle) * 96);
         level.getChunk(x >> 4, z >> 4);
         base = new BlockPos(x, level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z), z);
-        for (int i = 0; i < 15; i++) raiders.add(new Raider(this, i, i < 10));
+        for (int i = 0; i < 16; i++) raiders.add(new Raider(this, i, i < 10 || i == 15));
         return true;
     }
 
     /** 生存が1〜3体まで減ったら撤退し、10体以上に戻ったら再び攻める */
     private void updateRetreat(MinecraftServer server, ServerLevel level) {
-        long alive = raiders.stream().filter(Raider::isAlive).count();
+        long alive = raiders.stream().filter(r -> r.isAlive() && !r.miner()).count();
         if (!retreating && alive >= 1 && alive <= threshold) {
             retreating = true;
             say(server, "襲撃部隊が撤退していく…");
@@ -147,20 +168,56 @@ public class Team {
         return best;
     }
 
+    private static ServerLevel world(MinecraftServer server, int dim) {
+        ServerLevel level = dim == 1 ? server.getLevel(Level.NETHER) : dim == 2 ? server.getLevel(Level.END) : null;
+        return level != null ? level : server.overworld();
+    }
+
+    private static int dimOf(MinecraftServer server, ServerPlayer p) {
+        return p.level() == world(server, 1) ? 1 : p.level() == world(server, 2) ? 2 : 0;
+    }
+
+    /** プレイヤーが次元を移動した場所を覚える */
+    private void trackPlayers(MinecraftServer server, List<ServerPlayer> players) {
+        for (ServerPlayer p : players) {
+            if (!p.isAlive()) { // 死んで戻った場合は移動扱いにしない
+                lastSpots.remove(p.getUUID());
+                continue;
+            }
+            Spot now = new Spot(dimOf(server, p), p.blockPosition());
+            Spot before = lastSpots.put(p.getUUID(), now);
+            if (before != null && before.dim() != now.dim())
+                gates.put(before.dim() * 3 + now.dim(), new Gate(before.pos(), now.pos()));
+        }
+    }
+
+    private void chase(MinecraftServer server, ServerLevel here, Raider r, List<ServerPlayer> players) {
+        ServerPlayer p = players.stream().filter(q -> q.isAlive() && !q.isSpectator()).findFirst().orElse(null);
+        if (p == null || dimOf(server, p) == r.dim()) return;
+        int to = dimOf(server, p);
+        Gate gate = gates.get(r.dim() * 3 + to);
+        if (gate == null && r.dim() != 0 && to != 0) { // ネザーとエンドの間は地上を経由
+            to = 0;
+            gate = gates.get(r.dim() * 3);
+        }
+        if (gate != null) r.follow(here, gate.from(), gate.to(), to);
+        else r.follow(here, null, to == 0 ? null : p.blockPosition(), to); // 道が不明なら少し待って移動
+    }
+
     /** 各メンバーの周囲3x3チャンクを強制読み込みして、遠くでも動けるようにする */
-    private void updateChunks(ServerLevel level) {
+    private void updateChunks(MinecraftServer server) {
         Set<Chunk> wanted = new HashSet<>();
         for (Raider r : raiders) {
             BlockPos p = r.position(base);
             for (int dx = -1; dx <= 1; dx++)
                 for (int dz = -1; dz <= 1; dz++)
-                    wanted.add(new Chunk((p.getX() >> 4) + dx, (p.getZ() >> 4) + dz));
+                    wanted.add(new Chunk(r.dim(), (p.getX() >> 4) + dx, (p.getZ() >> 4) + dz));
         }
         for (Chunk c : wanted)
-            if (!forced.contains(c) && level.setChunkForced(c.x(), c.z(), true)) forced.add(c);
+            if (!forced.contains(c) && world(server, c.dim()).setChunkForced(c.x(), c.z(), true)) forced.add(c);
         forced.removeIf(c -> {
             if (wanted.contains(c)) return false;
-            level.setChunkForced(c.x(), c.z(), false);
+            world(server, c.dim()).setChunkForced(c.x(), c.z(), false);
             return true;
         });
     }

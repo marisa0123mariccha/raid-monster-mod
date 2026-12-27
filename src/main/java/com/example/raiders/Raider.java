@@ -93,6 +93,10 @@ public class Raider {
     private int movedAt = -100;
     private double aimX, aimZ, aimVX, aimVZ; // 相手の位置と速度
     private int aimedAt = -100;
+    private int dim; // 0:地上 1:ネザー 2:エンド
+    private int followTicks, anchorAge, lastTravel;
+    private float carryHealth;
+    private BlockPos anchor;
     private static long lastDashHit; // 部隊全体で最後にダッシュ攻撃した時刻
     private int xp, age;
 
@@ -122,6 +126,31 @@ public class Raider {
         return savedPos != null ? savedPos : base;
     }
 
+    int dim() { return dim; }
+
+    boolean isDeployed() { return deployed; }
+
+    /** 別の次元へ行った相手を追う。gate まで歩いて arrival に出る */
+    void follow(ServerLevel level, BlockPos gate, BlockPos arrival, int newDim) {
+        if (mob == null || !mob.isAlive() || mob.isRemoved()) return;
+        followTicks++;
+        boolean arrived = false;
+        if (gate != null) {
+            double dx = gate.getX() + 0.5 - mob.getX(), dz = gate.getZ() + 0.5 - mob.getZ();
+            arrived = dx * dx + dz * dz < 16;
+            if (!arrived) travel(level, gate);
+        }
+        if (!arrived && followTicks < (gate == null ? 200 : 1200)) return;
+        carryHealth = mob.getHealth();
+        discard(level);
+        dim = newDim;
+        savedPos = arrival;
+        respawnIn = 0;
+        followTicks = 0;
+    }
+
+    void stopFollowing() { followTicks = 0; }
+
     // ---------- 保存 ----------
 
     String save() {
@@ -132,6 +161,7 @@ public class Raider {
         s.append(isAlive() ? mob.blockPosition().asLong() : savedPos != null ? savedPos.asLong() : 0L);
         s.append(',').append(deployed ? 1 : 0).append(',').append(beef).append(',').append(steak);
         for (int a = 1; a < 4; a++) s.append(',').append(prot[a]);
+        s.append(',').append(dim);
         return s.toString();
     }
 
@@ -160,6 +190,7 @@ public class Raider {
             steak = Integer.parseInt(s[i + 3]);
         }
         if (i + 6 < s.length) for (int a = 1; a < 4; a++) prot[a] = Integer.parseInt(s[i + 3 + a]);
+        if (i + 7 < s.length) dim = Integer.parseInt(s[i + 7]);
     }
 
     // ---------- 出現と死亡 ----------
@@ -196,10 +227,13 @@ public class Raider {
         m.getAttribute(Attributes.FALL_DAMAGE_MULTIPLIER).setBaseValue(0.5); // 落下ダメージ半分
         m.getAttribute(Attributes.MOVEMENT_SPEED).setBaseValue(0.34); // プレイヤーの歩きとダッシュの間
         m.setCanPickUpLoot(false);
-        m.setCustomName(Component.literal((zombie ? "襲撃ゾンビ " : "襲撃スケルトン ") + (id + 1)));
+        m.setCustomName(Component.literal(miner() ? "採掘ゾンビ" : (zombie ? "襲撃ゾンビ " : "襲撃スケルトン ") + (id + 1)));
         if (!level.addFreshEntity(m)) return;
         mob = m;
         uuid = m.getUUID();
+        if (carryHealth > 0) m.setHealth(carryHealth);
+        carryHealth = 0;
+        anchor = null;
         savedPos = null;
         stuckTicks = craftTicks = eatTicks = noDoorUntil = 0;
         door = shelter = boatGoal = stepTarget = null;
@@ -245,6 +279,7 @@ public class Raider {
         mob = null;
         savedPos = null;
         respawnIn = Team.RESPAWN_TICKS;
+        dim = 0; // 復活は地上の拠点
     }
 
     // ---------- 毎tickの行動 ----------
@@ -288,11 +323,14 @@ public class Raider {
             mob.setDeltaMovement(0, up, 0);
         }
         if (age % 10 == 0) pickUp(level);
+        if (age % 4 == 0) solidifyLava(level);
         if (boat != null && rideBoat(level, player, base)) return;
 
         BlockPos feet = mob.blockPosition();
         for (BlockPos p : new BlockPos[] {feet, feet.above()}) {
-            if (level.getBlockState(p).is(Blocks.COBWEB)) {
+            String n = name(level.getBlockState(p));
+            if (n.endsWith("_fence_gate")) openDoor(level, p);
+            else if (level.getBlockState(p).is(Blocks.COBWEB) || n.endsWith("_fence") || n.endsWith("_wall")) { // 重なった柵は壊す
                 mine(level, p);
                 return;
             }
@@ -302,7 +340,7 @@ public class Raider {
         if (enemy == null || !enemy.isAlive() || enemy instanceof Zombie || enemy instanceof Skeleton
                 || mob.distanceToSqr(enemy) > 144)
             enemy = player;
-        if (!zombie && inv[ARROW] == 0) deployed = false; // 矢切れは戻って作り直す
+        if (!zombie && inv[ARROW] == 0 && dim == 0) deployed = false; // 矢切れは戻って作り直す
         if (!deployed && fullyEquipped()) {
             deployed = true;
             resource = null;
@@ -341,7 +379,7 @@ public class Raider {
             fight(level, enemy);
             return;
         }
-        if (team.retreating && feet.distSqr(base) > 24 * 24 && deployed) {
+        if (team.retreating && dim == 0 && feet.distSqr(base) > 24 * 24 && deployed) {
             stopBreaking(level);
             clearPlaced(level);
             craftTicks = 0;
@@ -363,7 +401,7 @@ public class Raider {
         }
 
         if (!deployed) gather(level, base);
-        else if (team.retreating) travel(level, base);
+        else if (team.retreating && dim == 0) travel(level, base);
         else if (beef + steak < 2 && hunt(level, true, 16)) return;
         else if (player != null) travel(level, player.blockPosition());
     }
@@ -492,9 +530,45 @@ public class Raider {
         return Math.min(ground + 3, towerY + 6);
     }
 
-    private boolean elite() { return id % 3 == 0; }
+    boolean miner() { return id == 15; } // 採掘して仲間に届ける係
+
+    private boolean elite() { return id % 3 == 0 && !miner(); }
+
+    private int ironShortage() {
+        int need = 0;
+        for (int a = 0; a < 4; a++) if (armor[a] == 0) need += ARMOR_COST[a];
+        if (zombie && sword < 3) need += 2;
+        if (elite() && pick < 3) need += 3;
+        if (inv[BUCKET] == 0) need += 3;
+        return Math.max(0, need - inv[IRON] - inv[RAW_IRON]);
+    }
+
+    private int diamondShortage() {
+        int need = 0;
+        for (int a = 0; a < 4; a++) if (armor[a] < 2) need += ARMOR_COST[a];
+        if (zombie && sword < 4) need += 2;
+        if (elite() && inv[ENCHANTER] == 0) need += 2;
+        return Math.max(0, need - inv[DIAMOND]);
+    }
+
+    /** 採掘係が、足りない仲間へ遠くから資材を送る */
+    void supply(Raider to) {
+        if (to == this || !isAlive() || !to.isAlive()) return;
+        give(to, IRON, to.ironShortage(), pick < 3 ? 3 : 0);
+        give(to, DIAMOND, to.diamondShortage(), pick < 4 ? 3 : 0);
+        give(to, STICK, 4 - to.inv[STICK], 4);
+        if (to.weaponNeedsEnchant() || to.armorToEnchant() >= 0) give(to, LAPIS, 3 - to.inv[LAPIS], 0);
+    }
+
+    private void give(Raider to, int item, int wanted, int keep) {
+        int n = Math.min(wanted, inv[item] - keep);
+        if (n <= 0) return;
+        inv[item] -= n;
+        to.inv[item] += n;
+    }
 
     private boolean fullyEquipped() {
+        if (miner()) return false; // 採掘係は出撃しない
         int need = elite() ? 2 : 1;
         for (int piece : armor) if (piece < need) return false;
         if (inv[BUCKET] == 0) return false;
@@ -553,7 +627,8 @@ public class Raider {
         int here = mob.blockPosition().getY();
         if (inv[COBBLE] < (inv[FURNACE] == 0 ? 11 : 3)) return here - 3;
         if (pick < 2) return null;
-        if (elite() && pick >= 3) {
+        if (miner() && pick >= 2 && inv[IRON] + inv[RAW_IRON] < 16) return 16;
+        if ((elite() || miner()) && pick >= 3) {
             if (needsDiamond() || needsObsidian()) return -52;
             if (needsLapis()) return 0;
         }
@@ -561,12 +636,8 @@ public class Raider {
     }
 
     private boolean needsIron() {
-        int need = 0;
-        for (int a = 0; a < 4; a++) if (armor[a] == 0) need += ARMOR_COST[a];
-        if (zombie && sword < 3) need += 2;
-        if (elite() && pick < 3) need += 3;
-        if (inv[BUCKET] == 0) need += 3;
-        return inv[IRON] + inv[RAW_IRON] < need;
+        if (miner()) return inv[IRON] + inv[RAW_IRON] < 32;
+        return ironShortage() > 0;
     }
 
     private boolean needsObsidian() {
@@ -574,10 +645,12 @@ public class Raider {
     }
 
     private boolean needsLapis() {
+        if (miner()) return pick >= 3 && inv[LAPIS] < 18;
         return (elite() ? pick == 4 : team.hasEnchanter()) && inv[LAPIS] < 3 && (weaponNeedsEnchant() || armorToEnchant() >= 0);
     }
 
     private boolean needsDiamond() {
+        if (miner()) return pick < 4 || inv[DIAMOND] < 32;
         if (!elite()) return false;
         return pick < 4 || (zombie && sword < 4) || armor[0] < 2 || armor[1] < 2 || armor[2] < 2 || armor[3] < 2
             || (inv[ENCHANTER] == 0 && inv[DIAMOND] < 2);
@@ -765,13 +838,13 @@ public class Raider {
         cooldown = sword > 0 ? 13 : 6; // プレイヤー(剣12.5tick、素手5tick)より少し長い
     }
 
-    /** 目の位置から2.65ブロック以内 */
+    /** 目の位置から2.5ブロック以内 */
     private boolean reaches(LivingEntity t) {
         var box = t.getBoundingBox();
         Vec3 eye = mob.getEyePosition();
         Vec3 near = new Vec3(Math.max(box.minX, Math.min(eye.x, box.maxX)),
             Math.max(box.minY, Math.min(eye.y, box.maxY)), Math.max(box.minZ, Math.min(eye.z, box.maxZ)));
-        return eye.distanceTo(near) <= 2.65 && mob.hasLineOfSight(t);
+        return eye.distanceTo(near) <= 2.5 && mob.hasLineOfSight(t);
     }
 
     private void swingArm() {
@@ -791,7 +864,9 @@ public class Raider {
             return;
         }
         if (mob.onGround() && farFrom(goal) && crossWater(level, goal)) return;
-        if (goal.getY() < mob.blockPosition().getY() - 3 && mob.onGround() && dropDown(level, goal)) return;
+        if (goal.getY() < mob.blockPosition().getY() - 3 && mob.onGround() && dropDown(level, goal, 4)) return;
+        if (mob.onGround() && leaveEdge(level, goal)) return;
+        if (unstick(level, goal)) return;
         if (age % 20 == 0) {
             if (mob.position().distanceTo(lastPos) < 1.0) stuckTicks = 80;
             lastPos = mob.position();
@@ -809,7 +884,9 @@ public class Raider {
         if (flat > 14) {
             int x = (int) Math.floor(mob.getX() + dx / flat * 14);
             int z = (int) Math.floor(mob.getZ() + dz / flat * 14);
-            way = new BlockPos(x, level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z), z);
+            // ネザーの地表判定は天井になるので使わない
+            int y = dim == 0 ? level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z) : mob.blockPosition().getY();
+            way = new BlockPos(x, y, z);
         }
         if (!mob.getNavigation().moveTo(way.getX() + 0.5, way.getY(), way.getZ() + 0.5, 1.0)) stuckTicks = 40;
     }
@@ -829,8 +906,63 @@ public class Raider {
         mob.setDeltaMovement(dx / flat * 0.22, up, dz / flat * 0.22);
     }
 
+    /** 足場の端にはみ出していたら、下へ行くなら降り、そうでなければ足場の上に戻る */
+    private boolean leaveEdge(ServerLevel level, BlockPos goal) {
+        double y = mob.getY();
+        BlockPos under = BlockPos.containing(mob.getX(), y - 0.2, mob.getZ());
+        if (solid(level, under) || solid(level, BlockPos.containing(mob.getX(), y - 0.6, mob.getZ()))) return false;
+        var box = mob.getBoundingBox();
+        for (double x : new double[] {box.minX, box.maxX}) {
+            for (double z : new double[] {box.minZ, box.maxZ}) {
+                BlockPos support = BlockPos.containing(x, y - 0.2, z);
+                if (!solid(level, support)) continue;
+                double dx = support.getX() + 0.5 - mob.getX();
+                double dz = support.getZ() + 0.5 - mob.getZ();
+                double flat = Math.max(0.01, Math.sqrt(dx * dx + dz * dz));
+                boolean drop = goal.getY() < y - 1 && (inv[BUCKET] > 0 || safeBelow(level, under.above()));
+                double speed = drop ? -0.2 : 0.15; // 降りるなら外側へ
+                mob.getNavigation().stop();
+                mob.setDeltaMovement(dx / flat * speed, mob.getDeltaMovement().y, dz / flat * speed);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 5秒以上進めていなければ、横から降りるか、目的地へ跳ぶ */
+    private boolean unstick(ServerLevel level, BlockPos goal) {
+        if (anchor == null || age - lastTravel > 2 || mob.blockPosition().distSqr(anchor) > 2) {
+            anchor = mob.blockPosition();
+            anchorAge = age;
+        }
+        lastTravel = age;
+        int waited = age - anchorAge;
+        if (waited < 100 || breaking != null) return false;
+        if (waited > 110) anchor = null;
+        if (mob.onGround() && goal.getY() <= mob.blockPosition().getY() && dropDown(level, goal, 1)) return true;
+        double dx = goal.getX() + 0.5 - mob.getX(), dz = goal.getZ() + 0.5 - mob.getZ();
+        double flat = Math.max(0.01, Math.sqrt(dx * dx + dz * dz));
+        BlockPos next = BlockPos.containing(mob.getX() + dx / flat, mob.getY() + 0.5, mob.getZ() + dz / flat);
+        if (!safeBelow(level, next) && hasBlocks()) place(level, next.below());
+        if (mob.onGround()) mob.getJumpControl().jump();
+        mob.setDeltaMovement(dx / flat * 0.2, mob.getDeltaMovement().y, dz / flat * 0.2);
+        return true;
+    }
+
+    /** 周りの溶岩は水で固める(水源は黒曜石、流れは丸石) */
+    private void solidifyLava(ServerLevel level) {
+        BlockPos feet = mob.blockPosition();
+        for (BlockPos p : BlockPos.betweenClosed(feet.offset(-3, -2, -3), feet.offset(3, 2, 3))) {
+            BlockState state = level.getBlockState(p);
+            if (!state.is(Blocks.LAVA)) continue;
+            boolean inside = p.equals(feet) || p.equals(feet.above()); // 体の中は埋めない
+            Block block = inside ? Blocks.AIR : state.getFluidState().isSource() ? Blocks.OBSIDIAN : Blocks.COBBLESTONE;
+            level.setBlockAndUpdate(p, block.defaultBlockState());
+        }
+    }
+
     /** 目的地が下なら、水か耐えられる高さへ飛び降りる */
-    private boolean dropDown(ServerLevel level, BlockPos goal) {
+    private boolean dropDown(ServerLevel level, BlockPos goal, int minHeight) {
         BlockPos feet = mob.blockPosition();
         // 落下ダメージ半分で、体力が6以上残る高さまで
         int limit = inv[BUCKET] > 0 ? 64 : 3 + Math.max(0, (int) (2 * (mob.getHealth() - 6)));
@@ -848,7 +980,7 @@ public class Raider {
                 if (state.is(Blocks.WATER)) { water = true; ok = true; height = i; break; }
                 if (solid(level, side.below(i))) { height = i - 1; ok = height <= limit; break; }
             }
-            if (!ok || height <= 3) continue;
+            if (!ok || height < minHeight) continue;
             double score = side.distSqr(goal) - (water ? 100000 : 0); // 水を優先
             if (score < bestScore) {
                 bestScore = score;
@@ -981,7 +1113,7 @@ public class Raider {
     private void openDoor(ServerLevel level, BlockPos p) {
         BlockState state = level.getBlockState(p);
         String n = name(state);
-        if (n.endsWith("_door") && !n.equals("iron_door") && !state.getValue(BlockStateProperties.OPEN)) {
+        if ((n.endsWith("_door") || n.endsWith("_fence_gate")) && !n.equals("iron_door") && !state.getValue(BlockStateProperties.OPEN)) {
             level.setBlockAndUpdate(p, state.setValue(BlockStateProperties.OPEN, true));
             swingArm();
         }
@@ -1068,7 +1200,7 @@ public class Raider {
             } else if (!hasBlocks() && resource != null) giveUp();
             return;
         }
-        if (under && dy < -1) {
+        if (under && dy < -1 && safeBelow(level, feet.below())) {
             if (findDoor(level, goal)) return;
             if (!lavaNear(level, feet.below(2))) mine(level, feet.below());
             return;
@@ -1093,6 +1225,12 @@ public class Raider {
             return;
         }
 
+        String frontName = name(level.getBlockState(front));
+        if (frontName.endsWith("_fence_gate")) openDoor(level, front);
+        else if (frontName.endsWith("_fence") || frontName.endsWith("_wall")) { // 高さ1.5は跳べないので壊す
+            mine(level, front);
+            return;
+        }
         if ((blocking(level, front) && blocking(level, front.above())) && findDoor(level, goal)) return;
         if (blocking(level, front)) {
             if (!blocking(level, front.above()) && !blocking(level, front.above(2)) && !solid(level, feet.above(2))) {
@@ -1311,7 +1449,7 @@ public class Raider {
             equip(level);
         }
         while (inv[PLANKS] < 8 && inv[LOG] > 0) { inv[LOG]--; inv[PLANKS] += 4; }
-        if (inv[STICK] < 6 && inv[PLANKS] >= 2) { inv[PLANKS] -= 2; inv[STICK] += 4; }
+        if (inv[STICK] < (miner() ? 16 : 6) && inv[PLANKS] >= 2) { inv[PLANKS] -= 2; inv[STICK] += 4; }
         if (inv[TABLE] == 0 && inv[PLANKS] >= 4) { inv[PLANKS] -= 4; inv[TABLE]++; }
         if (!mob.onGround()) return false;
 
@@ -1427,18 +1565,18 @@ public class Raider {
         if (inv[FURNACE] == 0 && inv[COBBLE] >= 8) return make(craft, COBBLE, 8, COBBLE, 0, () -> inv[FURNACE]++);
 
         // 2. 武器 (ダイヤ > 鉄 > 石)
-        if (elite() && zombie && sword < 4 && has(DIAMOND, 2, STICK, 1))
+        if (!miner() && zombie && sword < 4 && has(DIAMOND, 2, STICK, 1))
             return make(craft, DIAMOND, 2, STICK, 1, () -> { sword = 4; sharpness = 0; });
-        if (zombie && sword < 3 && has(IRON, 2, STICK, 1)) return make(craft, IRON, 2, STICK, 1, () -> { sword = 3; sharpness = 0; });
-        if (zombie && sword < 2 && has(COBBLE, 2, STICK, 1)) return make(craft, COBBLE, 2, STICK, 1, () -> sword = 2);
+        if (!miner() && zombie && sword < 3 && has(IRON, 2, STICK, 1)) return make(craft, IRON, 2, STICK, 1, () -> { sword = 3; sharpness = 0; });
+        if (!miner() && zombie && sword < 2 && has(COBBLE, 2, STICK, 1)) return make(craft, COBBLE, 2, STICK, 1, () -> sword = 2);
         if (!zombie && bow == 0 && has(STICK, 3, PLANKS, 3)) return make(craft, STICK, 3, PLANKS, 3, () -> bow = 1);
         if (!zombie && bow > 0 && inv[ARROW] < 16 && has(COBBLE, 1, STICK, 1))
             return make(craft, COBBLE, 1, STICK, 1, () -> inv[ARROW] += 4);
 
         // 3. 防具4部位 (精鋭はダイヤ優先)
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 4 && !miner(); i++) {
             final int a = i;
-            if (elite() && armor[a] < 2 && inv[DIAMOND] >= ARMOR_COST[a])
+            if (armor[a] < 2 && inv[DIAMOND] >= ARMOR_COST[a])
                 return make(craft, DIAMOND, ARMOR_COST[a], DIAMOND, 0, () -> { armor[a] = 2; prot[a] = 0; });
             if (armor[a] == 0 && inv[IRON] >= ARMOR_COST[a])
                 return make(craft, IRON, ARMOR_COST[a], IRON, 0, () -> armor[a] = 1);
@@ -1458,11 +1596,11 @@ public class Raider {
 
         // 5. 道具 (精鋭はダイヤを掘るために鉄ツルハシが必要)
         if (pick == 2 && has(IRON, 3, STICK, 2)) return make(craft, IRON, 3, STICK, 2, () -> pick = 3);
-        if (elite() && pick == 3 && has(DIAMOND, 3, STICK, 2)) return make(craft, DIAMOND, 3, STICK, 2, () -> pick = 4);
+        if ((elite() || miner()) && pick == 3 && has(DIAMOND, 3, STICK, 2)) return make(craft, DIAMOND, 3, STICK, 2, () -> pick = 4);
         if (axe < 2 && has(COBBLE, 3, STICK, 2)) return make(craft, COBBLE, 3, STICK, 2, () -> axe = 2);
 
         // 6. 水バケツ(全員)とエンチャント台(精鋭のみ)
-        if (inv[BUCKET] == 0 && inv[IRON] >= 3) return make(craft, IRON, 3, IRON, 0, () -> inv[BUCKET]++);
+        if (!miner() && inv[BUCKET] == 0 && inv[IRON] >= 3) return make(craft, IRON, 3, IRON, 0, () -> inv[BUCKET]++);
         if (!elite()) return false;
         if (inv[PAPER] < 3 && inv[CANE] >= 3) return make(craft, CANE, 3, CANE, 0, () -> inv[PAPER] += 3);
         if (inv[BOOK] == 0 && has(PAPER, 3, LEATHER, 1)) return make(craft, PAPER, 3, LEATHER, 1, () -> inv[BOOK]++);
