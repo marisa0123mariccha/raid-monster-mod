@@ -17,6 +17,8 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.Difficulty;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityTypes;
@@ -131,6 +133,20 @@ public class Raider {
 
     boolean isDeployed() { return deployed; }
 
+    boolean tooFar(BlockPos p) {
+        if (mob == null || dim != 0) return false;
+        double dx = mob.getX() - p.getX(), dz = mob.getZ() - p.getZ();
+        return dx * dx + dz * dz >= 1000 * 1000;
+    }
+
+    /** 体力と持ち物はそのまま、拠点に出し直す */
+    void relocate(ServerLevel level) {
+        carryHealth = mob.getHealth();
+        discard(level);
+        savedPos = null;
+        respawnIn = 0;
+    }
+
     boolean aboutToRespawn() { return mob == null && savedPos == null && respawnIn <= 1; }
 
     /** 別の次元へ行った相手を追う。gate まで歩いて arrival に出る */
@@ -229,6 +245,13 @@ public class Raider {
         m.setPersistenceRequired();
         m.getAttribute(Attributes.FALL_DAMAGE_MULTIPLIER).setBaseValue(0.5); // 落下ダメージ半分
         m.getAttribute(Attributes.MOVEMENT_SPEED).setBaseValue(0.34); // プレイヤーの歩きとダッシュの間
+        m.getAttribute(Attributes.FOLLOW_RANGE).setBaseValue(48); // 遠くまで経路を考える
+        m.getNavigation().setCanFloat(true);
+        if (miner()) { // ダイヤ一式相当の硬さと耐性I
+            m.getAttribute(Attributes.ARMOR).setBaseValue(11);
+            m.getAttribute(Attributes.ARMOR_TOUGHNESS).setBaseValue(8);
+            m.addEffect(new MobEffectInstance(MobEffects.RESISTANCE, -1, 0));
+        }
         m.setCanPickUpLoot(false);
         m.setCustomName(Component.literal(miner() ? "採掘ゾンビ" : (zombie ? "襲撃ゾンビ " : "襲撃スケルトン ") + (id + 1)));
         if (!level.addFreshEntity(m)) return;
@@ -273,7 +296,7 @@ public class Raider {
             if (!stack.isEmpty()) Block.popResource(level, at, stack);
         for (int a = 0; a < 4; a++) {
             ItemStack stack = armorStack(level, a);
-            if (!stack.isEmpty()) Block.popResource(level, at, stack);
+            if (!miner() && !stack.isEmpty()) Block.popResource(level, at, stack);
             armor[a] = 0;
         }
         pick = axe = sword = bow = sharpness = power = efficiency = xp = age = 0;
@@ -336,7 +359,12 @@ public class Raider {
             movedAt = age;
         }
         if (inv[PLANKS] < 16) inv[PLANKS] = 16; // 板材は常に使える(砂漠でも止まらない)
+        if (mob.isInWater() || level.getBlockState(BlockPos.containing(mob.getX(), mob.getY() - 0.6, mob.getZ())).is(Blocks.WATER)
+                || level.getBlockState(BlockPos.containing(mob.getX(), mob.getY() - 1.2, mob.getZ())).is(Blocks.WATER))
+            mob.resetFallDistance();
         waterLanding(level);
+        // 速さは属性の2乗にほぼ比例する。採掘係は1.75倍、逃走中はダッシュジャンプより少し速く
+        mob.getAttribute(Attributes.MOVEMENT_SPEED).setBaseValue(miner() ? 0.45 : fleeing ? 0.415 : 0.34);
         mob.removeAllGoals(goal -> true); // 普通のAIは使わない
         if (!mob.isInLava()) mob.clearFire(); // 日光で燃えない
         if (mob.isInWater()) {
@@ -391,10 +419,10 @@ public class Raider {
             flee(level, enemy);
             return;
         }
-        if (fightGolem(level)) return;
+        if (!miner() && fightGolem(level)) return;
         // 準備中と撤退中は5ブロック以内の敵にだけ自衛する
         double range = deployed && !team.retreating ? 16 : 5;
-        if (enemy != null && mob.distanceToSqr(enemy) <= range * range && mob.hasLineOfSight(enemy)) {
+        if (!miner() && enemy != null && mob.distanceToSqr(enemy) <= range * range && mob.hasLineOfSight(enemy)) {
             clearPlaced(level);
             craftTicks = 0;
             stopBreaking(level);
@@ -906,14 +934,14 @@ public class Raider {
             forceStep(level, goal);
             return;
         }
-        if (age % 10 != 0) return;
+        if (age % 20 != 0 && !mob.getNavigation().isDone() || age % 10 != 0) return;
         double dx = goal.getX() - mob.getX();
         double dz = goal.getZ() - mob.getZ();
         double flat = Math.sqrt(dx * dx + dz * dz);
         BlockPos way = goal;
-        if (flat > 14) {
-            int x = (int) Math.floor(mob.getX() + dx / flat * 14);
-            int z = (int) Math.floor(mob.getZ() + dz / flat * 14);
+        if (flat > 32) {
+            int x = (int) Math.floor(mob.getX() + dx / flat * 32);
+            int z = (int) Math.floor(mob.getZ() + dz / flat * 32);
             // ネザーの地表判定は天井になるので使わない
             int y = dim == 0 ? level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z) : mob.blockPosition().getY();
             way = new BlockPos(x, y, z);
@@ -1398,6 +1426,7 @@ public class Raider {
             return;
         }
         if (speed > 1 && efficiency > 0) speed += efficiency * efficiency + 1;
+        if (miner()) speed *= 3;
         if (mob.isUnderWater()) speed /= 5; // 顔まで沈んでいる時だけ遅くする(空中の減速はなし)
 
         mob.getNavigation().stop();
@@ -1692,6 +1721,12 @@ public class Raider {
     }
 
     private ItemStack armorStack(ServerLevel level, int a) {
+        if (miner()) { // 常に金一式(ダメージ軽減V)
+            Item[] gold = {Items.GOLDEN_CHESTPLATE, Items.GOLDEN_LEGGINGS, Items.GOLDEN_HELMET, Items.GOLDEN_BOOTS};
+            ItemStack stack = new ItemStack(gold[a]);
+            stack.enchant(holder(level, Enchantments.PROTECTION), 5);
+            return stack;
+        }
         if (armor[a] == 0) return ItemStack.EMPTY;
         ItemStack stack = new ItemStack(ARMOR[a][armor[a]]);
         if (prot[a] > 0) stack.enchant(holder(level, Enchantments.PROTECTION), prot[a]);

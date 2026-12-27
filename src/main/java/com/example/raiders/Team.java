@@ -117,6 +117,7 @@ public class Team {
         for (ServerPlayer p : players)
             if (p.level() == level && p.isAlive() && !p.isSpectator()) lastOverworld = p.blockPosition();
         if (raiders.stream().anyMatch(Raider::aboutToRespawn)) keepBaseNear(level);
+        if (elapsed % 100 == 0 && players.stream().anyMatch(p -> p.level() == level)) recallFar(level);
         if (elapsed % 10 == 0) updateChunks(server);
         for (Raider r : raiders) {
             ServerLevel here = world(server, r.dim());
@@ -167,6 +168,24 @@ public class Team {
         double angle = level.getRandom().nextDouble() * Math.PI * 2;
         int x = lastOverworld.getX() + (int) (Math.cos(angle) * 200);
         int z = lastOverworld.getZ() + (int) (Math.sin(angle) * 200);
+        level.getChunk(x >> 4, z >> 4);
+        base = new BlockPos(x, level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z), z);
+    }
+
+    /** 1000ブロック以上離れた兵は、プレイヤーから250〜600ブロックの地上へ移す */
+    private void recallFar(ServerLevel level) {
+        if (lastOverworld == null || raiders.stream().noneMatch(r -> r.tooFar(lastOverworld))) return;
+        double dx = base.getX() - lastOverworld.getX(), dz = base.getZ() - lastOverworld.getZ();
+        double d = Math.sqrt(dx * dx + dz * dz);
+        if (d < 260 || d > 590) newBase(level, 300 + level.getRandom().nextInt(250));
+        for (Raider r : raiders)
+            if (r.tooFar(lastOverworld)) r.relocate(level);
+    }
+
+    private void newBase(ServerLevel level, int distance) {
+        double angle = level.getRandom().nextDouble() * Math.PI * 2;
+        int x = lastOverworld.getX() + (int) (Math.cos(angle) * distance);
+        int z = lastOverworld.getZ() + (int) (Math.sin(angle) * distance);
         level.getChunk(x >> 4, z >> 4);
         base = new BlockPos(x, level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z), z);
     }
