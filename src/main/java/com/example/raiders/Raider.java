@@ -879,7 +879,9 @@ public class Raider {
 
     private void travel(ServerLevel level, BlockPos goal) {
         openDoors(level);
-        if (mob.isInWater()) {
+        boolean bobbing = !mob.onGround()
+                && level.getBlockState(BlockPos.containing(mob.getX(), mob.getY() - 0.6, mob.getZ())).is(Blocks.WATER);
+        if (mob.isInWater() || bobbing) {
             if (!farFrom(goal) || !startBoat(level, goal)) swim(goal);
             return;
         }
@@ -929,9 +931,11 @@ public class Raider {
         double flat = Math.max(0.01, Math.sqrt(dx * dx + dz * dz));
         double up = mob.getDeltaMovement().y;
         if (mob.horizontalCollision) up = 0.35; // 岸や段差をよじ登る
+        else if (goal.getY() < mob.getY() - 1 && flat < 2) up = -0.15; // 真下の目的地へは潜る
         else if (mob.isUnderWater()) up = 0.12;
         mob.getLookControl().setLookAt(goal.getX() + 0.5, mob.getEyeY(), goal.getZ() + 0.5);
-        mob.setDeltaMovement(dx / flat * 0.22, up, dz / flat * 0.22);
+        double speed = flat < 0.4 ? 0 : Math.min(0.22, flat * 0.2);
+        mob.setDeltaMovement(dx / flat * speed, up, dz / flat * speed);
     }
 
     /** 足場の端にはみ出していたら、下へ行くなら降り、そうでなければ足場の上に戻る */
@@ -1462,7 +1466,7 @@ public class Raider {
         double bestScore = Double.MAX_VALUE;
         for (BlockPos p : BlockPos.betweenClosed(center.offset(-12, -6, -12), center.offset(12, 6, 12))) {
             BlockState state = level.getBlockState(p);
-            if (state.isAir() || skipped.contains(p)) continue;
+            if (state.isAir() || skipped.contains(p) || level.getBlockState(p.above()).is(Blocks.WATER)) continue;
             String n = name(state);
             int penalty;
             if (diamond && n.endsWith("diamond_ore")) penalty = -200;
