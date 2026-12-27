@@ -9,6 +9,9 @@ import net.minecraft.core.Holder;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.sounds.SoundSource;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -83,6 +86,9 @@ public class Raider {
     private Entity boat;
     private BlockPos boatGoal, door, shelter;
     private int doorTicks, noDoorUntil;
+    private BlockPos stepTarget; // ジャンプで乗ろうとしている場所
+    private double prevX, prevZ, moveX, moveZ; // 直近の移動(ダッシュ攻撃の判定)
+    private int movedAt = -100;
     private int xp, age;
 
     // 一時的な状態
@@ -183,7 +189,7 @@ public class Raider {
         m.addTag(TAG);
         m.setPersistenceRequired();
         m.getAttribute(Attributes.FALL_DAMAGE_MULTIPLIER).setBaseValue(0.5); // 落下ダメージ半分
-        m.getAttribute(Attributes.MOVEMENT_SPEED).setBaseValue(0.32); // プレイヤーの歩き相当
+        m.getAttribute(Attributes.MOVEMENT_SPEED).setBaseValue(0.34); // プレイヤーの歩きとダッシュの間
         m.setCanPickUpLoot(false);
         m.setCustomName(Component.literal((zombie ? "襲撃ゾンビ " : "襲撃スケルトン ") + (id + 1)));
         if (!level.addFreshEntity(m)) return;
@@ -191,7 +197,7 @@ public class Raider {
         uuid = m.getUUID();
         savedPos = null;
         stuckTicks = craftTicks = eatTicks = noDoorUntil = 0;
-        door = shelter = boatGoal = null;
+        door = shelter = boatGoal = stepTarget = null;
         boat = null;
         fleeing = false;
         landingWater = null;
@@ -259,6 +265,15 @@ public class Raider {
 
         age++;
         if (cooldown > 0) cooldown--;
+        double mx = mob.getX() - prevX, mz = mob.getZ() - prevZ;
+        prevX = mob.getX();
+        prevZ = mob.getZ();
+        double step = mx * mx + mz * mz;
+        if (step > 0.08 * 0.08 && step < 1) { // 瞬間移動は数えない
+            moveX = mx;
+            moveZ = mz;
+            movedAt = age;
+        }
         waterLanding(level);
         mob.removeAllGoals(goal -> true); // 普通のAIは使わない
         if (!mob.isInLava()) mob.clearFire(); // 日光で燃えない
@@ -656,22 +671,38 @@ public class Raider {
         mob.setTarget(enemy);
         mob.getLookControl().setLookAt(enemy, 30, 30);
         double dist = mob.distanceTo(enemy);
-        boolean shooting = !zombie && bow > 0 && inv[ARROW] > 0 && dist > 3;
+        boolean shooting = !zombie && bow > 0 && inv[ARROW] > 0;
         mob.setItemSlot(EquipmentSlot.MAINHAND, shooting ? bowStack(level) : tool(level, SWORDS, sword));
         if (shooting) {
             mob.getNavigation().stop();
             if (cooldown == 0) {
                 ((Skeleton) mob).performRangedAttack(enemy, 1.0F);
                 inv[ARROW]--;
-                cooldown = 20; // 弓を引き切る時間
-            }
-        } else if (reaches(enemy)) {
-            if (cooldown == 0) {
-                attack(level, enemy);
+                cooldown = (int) Math.max(10, Math.min(30, dist * 2)); // 近いほど連射
             }
         } else {
-            travel(level, enemy.blockPosition());
+            // 開けた場所で近ければ、下がって踏み込むダッシュ攻撃を繰り返す
+            boolean open = dist < 6 && Math.abs(enemy.getY() - mob.getY()) < 1.5
+                    && !mob.horizontalCollision && !mob.isInWater() && mob.hasLineOfSight(enemy);
+            if (cooldown == 0 && reaches(enemy)) attack(level, enemy);
+            if (open) rush(level, enemy);
+            else if (!reaches(enemy)) travel(level, enemy.blockPosition());
         }
+    }
+
+    /** 殴った直後は少し下がり、次の攻撃の前に踏み込む */
+    private void rush(ServerLevel level, LivingEntity enemy) {
+        mob.getNavigation().stop();
+        double dx = enemy.getX() - mob.getX();
+        double dz = enemy.getZ() - mob.getZ();
+        double flat = Math.max(0.01, Math.sqrt(dx * dx + dz * dz));
+        boolean back = cooldown > 5 && flat < 2.2;
+        double sign = back ? -1 : 1;
+        BlockPos next = BlockPos.containing(mob.getX() + sign * dx / flat, mob.getY() + 0.5, mob.getZ() + sign * dz / flat);
+        if (!solid(level, next) && !safeBelow(level, next)) return; // 穴や溶岩には踏み込まない
+        mob.getMoveControl().setWantedPosition(
+                back ? mob.getX() - dx / flat : enemy.getX(), mob.getY(),
+                back ? mob.getZ() - dz / flat : enemy.getZ(), back ? 1.0 : 1.06);
     }
 
     /** 装備の反映を待たず、剣のランクからダメージを直接与える */
@@ -683,8 +714,17 @@ public class Raider {
             if (level.getDifficulty() == Difficulty.EASY) damage = (damage - 1) * 2;
             else if (level.getDifficulty() == Difficulty.HARD) damage /= 1.5F;
         }
-        target.hurtServer(level, level.damageSources().mobAttack(mob), damage);
-        cooldown = sword > 0 ? 19 : 11; // 剣は約0.95秒、素手は約0.55秒
+        // 相手に向かって動いている時だけ、ダッシュ攻撃になる
+        double tx = target.getX() - mob.getX(), tz = target.getZ() - mob.getZ();
+        double flat = Math.max(0.01, Math.sqrt(tx * tx + tz * tz));
+        boolean dashing = age - movedAt <= 3 && moveX * tx + moveZ * tz > 0;
+        if (target.hurtServer(level, level.damageSources().mobAttack(mob), damage) && dashing) {
+            target.push(tx / flat * 0.5, 0.1, tz / flat * 0.5); // 追加のノックバック
+            if (target instanceof ServerPlayer p) p.connection.send(new ClientboundSetEntityMotionPacket(p));
+            level.playSound(null, mob.getX(), mob.getY(), mob.getZ(),
+                    SoundEvents.PLAYER_ATTACK_KNOCKBACK, SoundSource.HOSTILE, 1.0F, 1.0F);
+        }
+        cooldown = sword > 0 ? 13 : 6; // プレイヤー(剣12.5tick、素手5tick)より少し長い
     }
 
     /** 目の位置から2.65ブロック以内 */
@@ -748,7 +788,7 @@ public class Raider {
         if (mob.horizontalCollision) up = 0.35; // 岸や段差をよじ登る
         else if (mob.isUnderWater()) up = 0.12;
         mob.getLookControl().setLookAt(goal.getX() + 0.5, mob.getEyeY(), goal.getZ() + 0.5);
-        mob.setDeltaMovement(dx / flat * 0.2, up, dz / flat * 0.2);
+        mob.setDeltaMovement(dx / flat * 0.22, up, dz / flat * 0.22);
     }
 
     /** 目的地が下なら、水か耐えられる高さへ飛び降りる */
@@ -970,6 +1010,13 @@ public class Raider {
             return;
         }
 
+        // 空中では掘る・置くを決め直さず、乗ろうとした場所へ進み続ける
+        if (!mob.onGround()) {
+            if (stepTarget != null) move(stepTarget);
+            return;
+        }
+        stepTarget = null;
+
         int dx = goal.getX() - feet.getX();
         int dz = goal.getZ() - feet.getZ();
         int dy = goal.getY() - feet.getY();
@@ -1003,7 +1050,8 @@ public class Raider {
                 if (solid(level, p)) { mine(level, p); return; }
             if (!solid(level, front)) place(level, front);
             mob.getJumpControl().jump();
-            move(front.above());
+            stepTarget = front.above();
+            move(stepTarget);
             return;
         }
 
@@ -1011,7 +1059,8 @@ public class Raider {
         if (blocking(level, front)) {
             if (!blocking(level, front.above()) && !blocking(level, front.above(2)) && !solid(level, feet.above(2))) {
                 mob.getJumpControl().jump();
-                move(front.above());
+                stepTarget = front.above();
+            move(stepTarget);
             } else if (solid(level, feet.above(2))) mine(level, feet.above(2));
             else if (blocking(level, front.above(2))) mine(level, front.above(2));
             else if (blocking(level, front.above())) mine(level, front.above());
