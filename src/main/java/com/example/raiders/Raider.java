@@ -97,7 +97,7 @@ public class Raider {
     private int followTicks, anchorAge, lastTravel;
     private float carryHealth;
     private BlockPos anchor, detour; // detour は回り道の行き先
-    private int detourUntil, lostTicks;
+    private int detourUntil, lostTicks, exploreStep;
     private static long lastDashHit; // 部隊全体で最後にダッシュ攻撃した時刻
     private int xp, age;
 
@@ -335,6 +335,7 @@ public class Raider {
             moveZ = mz;
             movedAt = age;
         }
+        if (inv[PLANKS] < 16) inv[PLANKS] = 16; // 板材は常に使える(砂漠でも止まらない)
         waterLanding(level);
         mob.removeAllGoals(goal -> true); // 普通のAIは使わない
         if (!mob.isInLava()) mob.clearFire(); // 日光で燃えない
@@ -629,10 +630,12 @@ public class Raider {
             }
         }
         // 拠点の周りを探す(時間がたつほど遠くまで)
-        double angle = (id + age / 600) * 1.3;
+        double angle = (id + exploreStep + age / 600) * 1.3;
         int radius = 24 + Math.min(72, age / 1200 * 8);
         int x = base.getX() + (int) (Math.cos(angle) * radius);
         int z = base.getZ() + (int) (Math.sin(angle) * radius);
+        double ex = x - mob.getX(), ez = z - mob.getZ();
+        if (ex * ex + ez * ez < 16) exploreStep++; // 着いたらすぐ次の場所へ
         travel(level, new BlockPos(x, level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z), z));
     }
 
@@ -1445,7 +1448,7 @@ public class Raider {
     }
 
     private BlockPos findResource(ServerLevel level) {
-        boolean wood = inv[LOG] < 8;
+        boolean wood = false; // 板材があるので木は集めない
         boolean stone = pick >= 1 && inv[COBBLE] < 24;
         boolean iron = pick >= 2 && needsIron();
         boolean coal = pick >= 1 && inv[COAL] < 16;
