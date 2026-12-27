@@ -89,6 +89,7 @@ public class Raider {
     private BlockPos stepTarget; // ジャンプで乗ろうとしている場所
     private double prevX, prevZ, moveX, moveZ; // 直近の移動(ダッシュ攻撃の判定)
     private int movedAt = -100;
+    private static long lastDashHit; // 部隊全体で最後にダッシュ攻撃した時刻
     private int xp, age;
 
     // 一時的な状態
@@ -718,8 +719,10 @@ public class Raider {
         double tx = target.getX() - mob.getX(), tz = target.getZ() - mob.getZ();
         double flat = Math.max(0.01, Math.sqrt(tx * tx + tz * tz));
         boolean dashing = age - movedAt <= 3 && moveX * tx + moveZ * tz > 0;
-        if (target.hurtServer(level, level.damageSources().mobAttack(mob), damage) && dashing) {
-            target.push(tx / flat * 0.5, 0.1, tz / flat * 0.5); // 追加のノックバック
+        if (target.hurtServer(level, level.damageSources().mobAttack(mob), damage) && dashing
+                && Math.abs(level.getGameTime() - lastDashHit) >= 10) { // 吹き飛ばしを重ねない
+            lastDashHit = level.getGameTime();
+            target.push(tx / flat * 0.2, 0, tz / flat * 0.2); // 追加のノックバック
             if (target instanceof ServerPlayer p) p.connection.send(new ClientboundSetEntityMotionPacket(p));
             level.playSound(null, mob.getX(), mob.getY(), mob.getZ(),
                     SoundEvents.PLAYER_ATTACK_KNOCKBACK, SoundSource.HOSTILE, 1.0F, 1.0F);
