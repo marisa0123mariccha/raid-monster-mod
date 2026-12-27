@@ -32,6 +32,7 @@ public class Team {
     private final Set<Chunk> forced = new HashSet<>();
     private BlockPos base;
     private int elapsed;
+    private BlockPos lastOverworld; // プレイヤーが地上で最後にいた場所
     private int threshold = 3;
     boolean retreating;
 
@@ -54,6 +55,7 @@ public class Team {
         forced.clear();
         lastSpots.clear();
         gates.clear();
+        lastOverworld = null;
         base = null;
         elapsed = 0;
         retreating = false;
@@ -112,12 +114,16 @@ public class Team {
             say(server, "どこかで何かが動き出した…");
         }
         trackPlayers(server, players);
+        for (ServerPlayer p : players)
+            if (p.level() == level && p.isAlive() && !p.isSpectator()) lastOverworld = p.blockPosition();
+        if (raiders.stream().anyMatch(Raider::aboutToRespawn)) keepBaseNear(level);
         if (elapsed % 10 == 0) updateChunks(server);
         for (Raider r : raiders) {
             ServerLevel here = world(server, r.dim());
             ServerPlayer target = nearestPlayer(here, players);
             r.tick(here, target, base);
-            if (target == null && r.isDeployed() && !retreating) chase(server, here, r, players);
+            if (r.dim() == 1) r.follow(here, null, null, 0); // ネザーに残っている兵は拠点へ戻す
+            else if (target == null && r.isDeployed() && !retreating) chase(server, here, r, players);
             else r.stopFollowing();
         }
         if (elapsed % 100 == 0 && raiders.size() == 16) { // 5秒ごとに資材を配る。精鋭が先
@@ -151,6 +157,18 @@ public class Team {
             retreating = false;
             threshold = 1 + level.getRandom().nextInt(3);
         }
+    }
+
+    /** 復活地点は必ずプレイヤーから500ブロック以内。離れすぎたら拠点を約200ブロック先へ移す */
+    private void keepBaseNear(ServerLevel level) {
+        if (lastOverworld == null) return;
+        double dx = base.getX() - lastOverworld.getX(), dz = base.getZ() - lastOverworld.getZ();
+        if (dx * dx + dz * dz <= 490 * 490) return; // 出現位置のずれの分だけ余裕を持たせる
+        double angle = level.getRandom().nextDouble() * Math.PI * 2;
+        int x = lastOverworld.getX() + (int) (Math.cos(angle) * 200);
+        int z = lastOverworld.getZ() + (int) (Math.sin(angle) * 200);
+        level.getChunk(x >> 4, z >> 4);
+        base = new BlockPos(x, level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z), z);
     }
 
     private static void say(MinecraftServer server, String text) {
@@ -195,6 +213,10 @@ public class Team {
         ServerPlayer p = players.stream().filter(q -> q.isAlive() && !q.isSpectator()).findFirst().orElse(null);
         if (p == null || dimOf(server, p) == r.dim()) return;
         int to = dimOf(server, p);
+        if (to == 1) { // ネザーへは追わない
+            r.stopFollowing();
+            return;
+        }
         Gate gate = gates.get(r.dim() * 3 + to);
         if (gate == null && r.dim() != 0 && to != 0) { // ネザーとエンドの間は地上を経由
             to = 0;

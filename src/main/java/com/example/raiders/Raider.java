@@ -96,7 +96,8 @@ public class Raider {
     private int dim; // 0:地上 1:ネザー 2:エンド
     private int followTicks, anchorAge, lastTravel;
     private float carryHealth;
-    private BlockPos anchor;
+    private BlockPos anchor, detour; // detour は回り道の行き先
+    private int detourUntil, lostTicks;
     private static long lastDashHit; // 部隊全体で最後にダッシュ攻撃した時刻
     private int xp, age;
 
@@ -129,6 +130,8 @@ public class Raider {
     int dim() { return dim; }
 
     boolean isDeployed() { return deployed; }
+
+    boolean aboutToRespawn() { return mob == null && savedPos == null && respawnIn <= 1; }
 
     /** 別の次元へ行った相手を追う。gate まで歩いて arrival に出る */
     void follow(ServerLevel level, BlockPos gate, BlockPos arrival, int newDim) {
@@ -234,6 +237,7 @@ public class Raider {
         if (carryHealth > 0) m.setHealth(carryHealth);
         carryHealth = 0;
         anchor = null;
+        detourUntil = 0;
         savedPos = null;
         stuckTicks = craftTicks = eatTicks = noDoorUntil = 0;
         door = shelter = boatGoal = stepTarget = null;
@@ -288,8 +292,25 @@ public class Raider {
         if (mob != null && mob.isRemoved()) {
             var reason = mob.getRemovalReason();
             if (reason != null && !reason.shouldDestroy()) {
-                Entity e = level.getEntity(uuid);
-                if (e instanceof Mob found) mob = found;
+                // 読み込み直しや次元移動なら、全ての次元から探し直す
+                var server = level.getServer();
+                for (ServerLevel other : server.getAllLevels()) {
+                    if (other.getEntity(uuid) instanceof Mob found && !found.isRemoved()) {
+                        mob = found;
+                        dim = other == server.getLevel(net.minecraft.world.level.Level.NETHER) ? 1
+                            : other == server.getLevel(net.minecraft.world.level.Level.END) ? 2 : 0;
+                        lostTicks = 0;
+                        return;
+                    }
+                }
+                if (++lostTicks > 100) { // 5秒見つからなければ、最後の場所に作り直す
+                    savedPos = mob.blockPosition();
+                    carryHealth = mob.getHealth();
+                    mob = null;
+                    boat = null;
+                    respawnIn = 0;
+                    lostTicks = 0;
+                }
                 return;
             }
         }
@@ -865,6 +886,10 @@ public class Raider {
         }
         if (mob.onGround() && farFrom(goal) && crossWater(level, goal)) return;
         if (goal.getY() < mob.blockPosition().getY() - 3 && mob.onGround() && dropDown(level, goal, 4)) return;
+        if (age < detourUntil) {
+            if (age % 10 == 0) mob.getNavigation().moveTo(detour.getX() + 0.5, detour.getY(), detour.getZ() + 0.5, 1.0);
+            return;
+        }
         if (mob.onGround() && leaveEdge(level, goal)) return;
         if (unstick(level, goal)) return;
         if (age % 20 == 0) {
@@ -919,14 +944,30 @@ public class Raider {
                 double dx = support.getX() + 0.5 - mob.getX();
                 double dz = support.getZ() + 0.5 - mob.getZ();
                 double flat = Math.max(0.01, Math.sqrt(dx * dx + dz * dz));
-                boolean drop = goal.getY() < y - 1 && (inv[BUCKET] > 0 || safeBelow(level, under.above()));
-                double speed = drop ? -0.2 : 0.15; // 降りるなら外側へ
-                mob.getNavigation().stop();
-                mob.setDeltaMovement(dx / flat * speed, mob.getDeltaMovement().y, dz / flat * speed);
+                boolean wantDown = goal.getY() < y - 1;
+                double gx = goal.getX() + 0.5 - mob.getX(), gz = goal.getZ() + 0.5 - mob.getZ();
+                if (wantDown && (inv[BUCKET] > 0 || safeBelow(level, under.above()))) { // 外へ踏み出して降りる
+                    mob.getNavigation().stop();
+                    mob.setDeltaMovement(-dx / flat * 0.2, mob.getDeltaMovement().y, -dz / flat * 0.2);
+                } else if (hasBlocks() && (!wantDown || gx * gx + gz * gz > 9)
+                        && level.getBlockState(under).canBeReplaced()) { // 足元に置いて橋を伸ばす
+                    place(level, under);
+                } else startDetour(goal);
                 return true;
             }
         }
         return false;
+    }
+
+    /** 端で進めないときは、横へ6ブロックほど回り込む */
+    private void startDetour(BlockPos goal) {
+        double dx = goal.getX() + 0.5 - mob.getX(), dz = goal.getZ() + 0.5 - mob.getZ();
+        double flat = Math.max(0.01, Math.sqrt(dx * dx + dz * dz));
+        double side = mob.getRandom().nextBoolean() ? 6 : -6;
+        detour = BlockPos.containing(mob.getX() - dz / flat * side - dx / flat * 3, mob.getY(),
+                mob.getZ() + dx / flat * side - dz / flat * 3);
+        detourUntil = age + 80;
+        stuckTicks = 0;
     }
 
     /** 5秒以上進めていなければ、横から降りるか、目的地へ跳ぶ */
@@ -1261,8 +1302,7 @@ public class Raider {
                     return;
                 }
             }
-            BlockPos side = feet.relative(dir.getClockWise());
-            if (safeBelow(level, side) && !solid(level, side)) move(side);
+            startDetour(goal);
             return;
         }
         move(front);
