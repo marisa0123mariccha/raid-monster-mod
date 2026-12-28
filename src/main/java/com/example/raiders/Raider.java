@@ -107,7 +107,12 @@ public class Raider {
     private BlockPos anchor, detour; // detour は回り道の行き先
     private int detourUntil, lostTicks, exploreStep, noRouteUntil, hurtAt;
     private float lastHealth;
-    private BlockPos waterNext; // 水中の道で次に向かうマス
+    private final ArrayDeque<BlockPos> waterPath = new ArrayDeque<>(); // 水中でたどるマス
+    private BlockPos waterGoal;
+    private int waterPlannedAt, waterMovedAt;
+    private Vec3 waterLast = Vec3.ZERO;
+    private Direction escapeDir; // 埋められたときに掘り進む向き
+    private Vec3 hopDir; // ダッシュジャンプ中の向き
     private int wallTicks; // 水中で岸にぶつかり続けている時間
     private boolean routed, fleeTower; // 歩ける道がある / 逃げながら積んでいる
     private BlockPos routeFrom;
@@ -269,6 +274,9 @@ public class Raider {
         mob = m;
         uuid = m.getUUID();
         lastHealth = 0;
+        waterPath.clear();
+        waterGoal = null;
+        escapeDir = null;
         hurtAt = age;
         if (carryHealth > 0) m.setHealth(carryHealth);
         carryHealth = 0;
@@ -470,6 +478,7 @@ public class Raider {
             if (startCraft(level)) return;
         }
 
+        if (digOut(level, deployed && player != null && !team.retreating ? player.blockPosition() : base)) return;
         if (!deployed) gather(level, base);
         else if (team.retreating && dim == 0) travel(level, base);
         else if (beef + steak < 2 && hunt(level, true, 16)) return;
@@ -504,22 +513,31 @@ public class Raider {
     /** 壊さずに逃げる。逃げ道がなければ、相手との間をブロックで塞ぐ */
     private void escape(ServerLevel level, LivingEntity enemy) {
         mob.getNavigation().stop();
+        // 空中では向きを変えず、踏み切った方向へそのまま跳ぶ
+        if (hopDir != null && !mob.onGround() && !mob.isInWater()) {
+            mob.setDeltaMovement(hopDir.x * 0.36, mob.getDeltaMovement().y, hopDir.z * 0.36);
+            return;
+        }
+        hopDir = null;
         double ax = mob.getX() - enemy.getX(), az = mob.getZ() - enemy.getZ();
         double flat = Math.max(0.01, Math.sqrt(ax * ax + az * az));
         ax /= flat;
         az /= flat;
         BlockPos feet = BlockPos.containing(mob.getX(), mob.getY() + 0.5, mob.getZ());
         BlockPos best = null;
+        int bestDx = 0, bestDz = 0;
         double bestScore = -0.2; // 相手の方へは向かわない
         for (int dx = -1; dx <= 1; dx++) {
             for (int dz = -1; dz <= 1; dz++) {
                 if (dx == 0 && dz == 0) continue;
                 double score = (dx * ax + dz * az) / Math.sqrt(dx * dx + dz * dz);
                 if (score <= bestScore) continue;
-                BlockPos end = openPath(level, feet, dx, dz);
+                BlockPos end = openPath(level, feet, dx, dz, 3);
                 if (end != null) {
                     bestScore = score;
                     best = end;
+                    bestDx = dx;
+                    bestDz = dz;
                 }
             }
         }
@@ -535,9 +553,16 @@ public class Raider {
         if (best != null && !fleeTower) {
             if (mob.isInWater()) swim(level, best);
             else {
-                move(best);
-                // 段差を越え、開けた場所ではプレイヤーのようにダッシュジャンプする
-                if (mob.onGround() && !solid(level, mob.blockPosition().above(2))) mob.getJumpControl().jump();
+                // 先が5ブロック以上開けていればダッシュジャンプ、狭ければ走る
+                if (mob.onGround() && !solid(level, feet.above(2))
+                        && openPath(level, feet, bestDx, bestDz, 5) != null) {
+                    hopDir = new Vec3(bestDx, 0, bestDz).normalize();
+                    mob.getJumpControl().jump();
+                    mob.setDeltaMovement(hopDir.x * 0.36, mob.getDeltaMovement().y, hopDir.z * 0.36);
+                } else {
+                    move(best);
+                    if (mob.onGround() && mob.horizontalCollision) mob.getJumpControl().jump(); // 段差
+                }
             }
             return;
         }
@@ -561,9 +586,9 @@ public class Raider {
     }
 
     /** 掘らずに3ブロック進めるなら行き先を返す(1段の上りはOK、穴は不可) */
-    private BlockPos openPath(ServerLevel level, BlockPos from, int dx, int dz) {
+    private BlockPos openPath(ServerLevel level, BlockPos from, int dx, int dz, int length) {
         BlockPos p = from;
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < length; i++) {
             // 斜めは角をすり抜けられないので両側も空いている必要がある
             if (dx != 0 && dz != 0 && (blocking(level, p.offset(dx, 0, 0)) || blocking(level, p.offset(0, 0, dz))))
                 return null;
@@ -1019,7 +1044,6 @@ public class Raider {
         boolean deep = mob.isUnderWater() || mob.isInWater()
                 && !solid(level, BlockPos.containing(mob.getX(), mob.getY() - 0.6, mob.getZ()));
         if (deep || bobbing) {
-            if (!farFrom(goal) && followRoute(level, goal)) return; // 洞窟の通路などは道順どおりに
             if (!farFrom(goal) || !startBoat(level, goal)) swim(level, goal);
             return;
         }
@@ -1079,28 +1103,106 @@ public class Raider {
         return null;
     }
 
-    /** 水のマスをたどって目的地に一番近づける道を探し、最初の1歩を返す。なければ null */
-    private BlockPos findWaterStep(ServerLevel level, BlockPos goal) {
+    /** 道順のマスの中心を1つずつたどる。道がなければ掘る。どちらもできなければ false */
+    private boolean followWater(ServerLevel level, BlockPos goal) {
+        if (mob.position().distanceTo(waterLast) > 0.5) {
+            waterLast = mob.position();
+            waterMovedAt = age;
+        }
+        boolean stale = waterGoal == null || waterGoal.distSqr(goal) > 16 || age - waterPlannedAt > 100
+                || age - waterMovedAt > 30 && age - waterPlannedAt > 30;
+        if (waterPath.isEmpty() && age - waterPlannedAt >= 5 || stale) planWater(level, goal);
+        BlockPos next = waterPath.peek();
+        if (next != null && mob.position().distanceTo(Vec3.atBottomCenterOf(next)) < 0.15) {
+            waterPath.poll();
+            next = waterPath.peek();
+        }
+        if (next == null) return digThrough(level, goal);
+        Vec3 to = Vec3.atBottomCenterOf(next).subtract(mob.position());
+        Vec3 v = to.length() > 0.2 ? to.normalize().scale(0.2) : to;
+        mob.getLookControl().setLookAt(next.getX() + 0.5, next.getY() + 1.5, next.getZ() + 0.5);
+        mob.setDeltaMovement(v.x, v.y, v.z);
+        wallTicks = 0;
+        return true;
+    }
+
+    /** 水のマスを広く調べて、目的地に一番近づける道順を作る */
+    private void planWater(ServerLevel level, BlockPos goal) {
+        waterPath.clear();
+        waterGoal = goal;
+        waterPlannedAt = waterMovedAt = age;
         BlockPos start = mob.blockPosition();
         Map<BlockPos, BlockPos> from = new HashMap<>();
         ArrayDeque<BlockPos> queue = new ArrayDeque<>();
         from.put(start, start);
         queue.add(start);
         BlockPos best = start;
-        while (!queue.isEmpty() && from.size() < 600) {
+        while (!queue.isEmpty() && from.size() < 3000) {
             BlockPos p = queue.poll();
             if (p.distSqr(goal) < best.distSqr(goal)) best = p;
             if (p.equals(goal)) break;
+            if (!p.equals(start) && !swimmable(level, p)) continue; // 陸に出たらそこまで
             for (Direction d : Direction.values()) {
                 BlockPos n = p.relative(d);
-                if (from.containsKey(n) || !swimmable(level, n)) continue;
+                if (from.containsKey(n)) continue;
+                boolean land = solid(level, n.below()) && !solid(level, n) && !solid(level, n.above());
+                if (!swimmable(level, n) && !land) continue;
                 from.put(n, p);
                 queue.add(n);
             }
         }
-        if (best.equals(start)) return null;
-        while (!from.get(best).equals(start)) best = from.get(best);
-        return best;
+        if (best.equals(start)) return;
+        for (BlockPos p = best; !p.equals(start); p = from.get(p)) waterPath.addFirst(p);
+        waterPath.addFirst(start); // まず今いるマスの中心にそろえる
+    }
+
+    /** 泳げる道がないとき(1マスの隙間など)は、目的地の方向を掘る */
+    private boolean digThrough(ServerLevel level, BlockPos goal) {
+        BlockPos feet = mob.blockPosition();
+        int dx = goal.getX() - feet.getX(), dz = goal.getZ() - feet.getZ();
+        Direction d = Math.abs(dx) > Math.abs(dz)
+            ? (dx > 0 ? Direction.EAST : Direction.WEST)
+            : (dz > 0 ? Direction.SOUTH : Direction.NORTH);
+        BlockPos front = feet.relative(d);
+        for (BlockPos p : new BlockPos[] {front.above(), front}) {
+            if (solid(level, p) && canMine(level, p)) {
+                mine(level, p);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean canMine(ServerLevel level, BlockPos p) {
+        BlockState state = level.getBlockState(p);
+        float hardness = state.getDestroySpeed(level, p);
+        return hardness >= 0 && !state.hasBlockEntity() && (hardness < 20 || pick == 4);
+    }
+
+    /** 壊せない蓋(黒曜石など)で埋められたら、横を掘って出る */
+    private boolean digOut(ServerLevel level, BlockPos goal) {
+        BlockPos feet = BlockPos.containing(mob.getX(), mob.getY() + 0.5, mob.getZ());
+        BlockPos cap = solid(level, feet.above()) ? feet.above() : feet.above(2);
+        boolean capped = solid(level, cap) && !canMine(level, cap);
+        if (!capped) {
+            escapeDir = null;
+            return false;
+        }
+        Direction toward = Math.abs(goal.getX() - feet.getX()) > Math.abs(goal.getZ() - feet.getZ())
+            ? (goal.getX() > feet.getX() ? Direction.EAST : Direction.WEST)
+            : (goal.getZ() > feet.getZ() ? Direction.SOUTH : Direction.NORTH);
+        for (Direction d : new Direction[] {escapeDir, toward, toward.getClockWise(),
+                toward.getCounterClockWise(), toward.getOpposite()}) {
+            if (d == null) continue;
+            BlockPos low = feet.relative(d), high = low.above();
+            if (solid(level, low) && !canMine(level, low) || solid(level, high) && !canMine(level, high)) continue;
+            escapeDir = d;
+            if (solid(level, high)) mine(level, high);
+            else if (solid(level, low)) mine(level, low);
+            else move(low);
+            return true;
+        }
+        return false;
     }
 
     /** 体(高さ2マス)が入り、水の中か水面のマス */
@@ -1119,19 +1221,7 @@ public class Raider {
         double dx = goal.getX() + 0.5 - mob.getX();
         double dz = goal.getZ() + 0.5 - mob.getZ();
         double flat = Math.max(0.01, Math.sqrt(dx * dx + dz * dz));
-        // 通路があれば、上下も含めて道順どおりに泳ぐ
-        if (age % 5 == 0 || waterNext == null || mob.position().distanceTo(Vec3.atBottomCenterOf(waterNext)) < 0.4)
-            waterNext = findWaterStep(level, goal);
-        if (waterNext != null) {
-            Vec3 to = Vec3.atBottomCenterOf(waterNext).subtract(mob.position());
-            if (to.length() > 0.05) {
-                Vec3 v = to.normalize().scale(0.2);
-                mob.getLookControl().setLookAt(waterNext.getX() + 0.5, waterNext.getY() + 1.5, waterNext.getZ() + 0.5);
-                mob.setDeltaMovement(v.x, v.y, v.z);
-                wallTicks = 0;
-                return;
-            }
-        }
+        if (followWater(level, goal)) return;
         // 岸が高くて登れないときは、足元にブロックを置いて1段ずつ上がる
         if (mob.horizontalCollision) wallTicks++;
         else if (wallTicks > 0) wallTicks--;
