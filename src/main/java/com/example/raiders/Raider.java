@@ -99,7 +99,8 @@ public class Raider {
     private int followTicks, anchorAge, lastTravel;
     private float carryHealth;
     private BlockPos anchor, detour; // detour は回り道の行き先
-    private int detourUntil, lostTicks, exploreStep, noRouteUntil;
+    private int detourUntil, lostTicks, exploreStep, noRouteUntil, hurtAt;
+    private float lastHealth;
     private boolean routed, fleeTower; // 歩ける道がある / 逃げながら積んでいる
     private BlockPos routeFrom;
     private static long lastDashHit; // 部隊全体で最後にダッシュ攻撃した時刻
@@ -259,6 +260,8 @@ public class Raider {
         if (!level.addFreshEntity(m)) return;
         mob = m;
         uuid = m.getUUID();
+        lastHealth = 0;
+        hurtAt = age;
         if (carryHealth > 0) m.setHealth(carryHealth);
         carryHealth = 0;
         anchor = null;
@@ -350,6 +353,10 @@ public class Raider {
         }
 
         age++;
+        // 10秒間ダメージがなければ、4秒ごとにハート半分回復
+        if (mob.getHealth() < lastHealth) hurtAt = age;
+        if (age - hurtAt >= 200 && age % 80 == 0) mob.heal(1);
+        lastHealth = mob.getHealth();
         if (cooldown > 0) cooldown--;
         double mx = mob.getX() - prevX, mz = mob.getZ() - prevZ;
         prevX = mob.getX();
@@ -418,7 +425,6 @@ public class Raider {
         if (fleeing) {
             if (shelter != null) { // 囲いの中で回復を待つ
                 mob.getNavigation().stop();
-                if (age % 80 == 0) mob.heal(1);
                 return;
             }
             flee(level, enemy);
@@ -479,7 +485,6 @@ public class Raider {
             escape(level, enemy);
             return;
         }
-        if (age % 80 == 0) mob.heal(1); // 肉がなくても安全なら少しずつ回復
         if (age >= nextCraft) { // 生肉があれば焼く
             nextCraft = age + 40;
             if (startCraft(level)) return;
@@ -520,7 +525,11 @@ public class Raider {
         if (fleeTower && mob.getY() >= enemy.getY() + 4) return; // 十分な高さなら待つ
         if (best != null && !fleeTower) {
             if (mob.isInWater()) swim(best);
-            else move(best);
+            else {
+                move(best);
+                // 段差を越え、開けた場所ではプレイヤーのようにダッシュジャンプする
+                if (mob.onGround() && !solid(level, mob.blockPosition().above(2))) mob.getJumpControl().jump();
+            }
             return;
         }
         fleeTower = true;
