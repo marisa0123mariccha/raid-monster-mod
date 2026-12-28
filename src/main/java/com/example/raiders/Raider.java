@@ -1043,7 +1043,7 @@ public class Raider {
                 && level.getBlockState(BlockPos.containing(mob.getX(), mob.getY() - 0.6, mob.getZ())).is(Blocks.WATER);
         boolean deep = mob.isUnderWater() || mob.isInWater()
                 && !solid(level, BlockPos.containing(mob.getX(), mob.getY() - 0.6, mob.getZ()));
-        if (deep || bobbing) {
+        if (deep || bobbing || mob.isInWater()) {
             if (!farFrom(goal) || !startBoat(level, goal)) swim(level, goal);
             return;
         }
@@ -1213,7 +1213,7 @@ public class Raider {
                 && (state.is(Blocks.WATER) || level.getBlockState(p.below()).is(Blocks.WATER));
     }
 
-    /** 水中は経路探索を使わず、目的地へまっすぐ泳ぐ */
+        /** 水中・浅瀬・水中洞窟すべてで止まらず泳いで岸や地上へ出る */
     private void swim(ServerLevel level, BlockPos goal) {
         mob.getNavigation().stop();
         pillar = null;
@@ -1221,26 +1221,29 @@ public class Raider {
         double dx = goal.getX() + 0.5 - mob.getX();
         double dz = goal.getZ() + 0.5 - mob.getZ();
         double flat = Math.max(0.01, Math.sqrt(dx * dx + dz * dz));
-        if (followWater(level, goal)) return;
-        // 岸が高くて登れないときは、足元にブロックを置いて1段ずつ上がる
+        BlockPos feet = mob.blockPosition();
+        if (mob.horizontalCollision && wallTicks > 25) {
+            if (digThrough(level, goal)) return;
+        }
         if (mob.horizontalCollision) wallTicks++;
         else if (wallTicks > 0) wallTicks--;
-        BlockPos feet = mob.blockPosition();
         if (wallTicks > 20 && hasBlocks() && !solid(level, feet.above()) && !solid(level, feet.above(2))
                 && level.getBlockState(feet).canBeReplaced()) {
             mob.snapTo(mob.getX(), feet.getY() + 1, mob.getZ(), mob.getYRot(), mob.getXRot());
-            place(level, feet); // 先に上がってから置く
-            wallTicks = 12; // 次の段は少し待ってから
+            place(level, feet);
+            wallTicks = 12;
             return;
         }
         double up = mob.getDeltaMovement().y;
-        if (mob.horizontalCollision) up = 0.35; // 岸や段差をよじ登る
-        else if (goal.getY() < mob.getY() - 1 && flat < 2) up = -0.15; // 真下の目的地へは潜る
-        else if (mob.isUnderWater()) up = 0.12;
+        boolean roofed = solid(level, feet.above(2));
+        if (mob.horizontalCollision) up = roofed ? 0.0 : 0.35;
+        else if (goal.getY() < mob.getY() - 1 && flat < 2) up = -0.15;
+        else if (mob.isUnderWater()) up = roofed ? -0.05 : 0.12;
         mob.getLookControl().setLookAt(goal.getX() + 0.5, mob.getEyeY(), goal.getZ() + 0.5);
         double speed = flat < 0.4 ? 0 : Math.min(0.22, flat * 0.2);
         mob.setDeltaMovement(dx / flat * speed, up, dz / flat * speed);
     }
+
 
     /** 足場の端にはみ出していたら、下へ行くなら降り、そうでなければ足場の上に戻る */
     private boolean leaveEdge(ServerLevel level, BlockPos goal) {
