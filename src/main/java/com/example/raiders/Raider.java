@@ -99,7 +99,9 @@ public class Raider {
     private int followTicks, anchorAge, lastTravel;
     private float carryHealth;
     private BlockPos anchor, detour; // detour は回り道の行き先
-    private int detourUntil, lostTicks, exploreStep;
+    private int detourUntil, lostTicks, exploreStep, noRouteUntil;
+    private boolean routed, fleeTower; // 歩ける道がある / 逃げながら積んでいる
+    private BlockPos routeFrom;
     private static long lastDashHit; // 部隊全体で最後にダッシュ攻撃した時刻
     private int xp, age;
 
@@ -397,8 +399,11 @@ public class Raider {
         }
         if (mob.getHealth() <= 8) fleeing = true; // ハート4個以下
         if (mob.getHealth() >= 14) fleeing = false;
-        if (!fleeing) shelter = null;
-        else if (buildShelter(level, enemy)) return;
+        if (!fleeing) {
+            shelter = null;
+            fleeTower = false;
+        }
+        if (fleeing && buildShelter(level, enemy)) return;
         if (eatTicks == 0 && (steak > 0 && (fleeing || mob.getHealth() <= mob.getMaxHealth() - 8)
                 || fleeing && beef > 0)) {
             eatTicks = 32; // プレイヤーと同じ約1.6秒
@@ -459,7 +464,6 @@ public class Raider {
     /** 敵から離れ、安全なら食料を探して回復を待つ */
     private void flee(ServerLevel level, LivingEntity enemy) {
         towerY = null;
-        pillar = null;
         stopBreaking(level);
         if (enemy == null || mob.distanceToSqr(enemy) >= 24 * 24) {
             if (craftTicks > 0) {
@@ -472,9 +476,7 @@ public class Raider {
             clearPlaced(level);
         }
         if (enemy != null && mob.distanceToSqr(enemy) < 24 * 24) {
-            BlockPos feet = mob.blockPosition();
-            travel(level, feet.offset(Integer.signum(feet.getX() - enemy.getBlockX()) * 12, 0,
-                    Integer.signum(feet.getZ() - enemy.getBlockZ()) * 12));
+            escape(level, enemy);
             return;
         }
         if (age % 80 == 0) mob.heal(1); // 肉がなくても安全なら少しずつ回復
@@ -485,13 +487,82 @@ public class Raider {
         if (craftTicks > 0 || beef + steak >= 4 || !hunt(level, true, 32)) mob.getNavigation().stop();
     }
 
+    /** 壊さずに逃げる。逃げ道がなければ、相手との間をブロックで塞ぐ */
+    private void escape(ServerLevel level, LivingEntity enemy) {
+        mob.getNavigation().stop();
+        double ax = mob.getX() - enemy.getX(), az = mob.getZ() - enemy.getZ();
+        double flat = Math.max(0.01, Math.sqrt(ax * ax + az * az));
+        ax /= flat;
+        az /= flat;
+        BlockPos feet = BlockPos.containing(mob.getX(), mob.getY() + 0.5, mob.getZ());
+        BlockPos best = null;
+        double bestScore = -0.2; // 相手の方へは向かわない
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                if (dx == 0 && dz == 0) continue;
+                double score = (dx * ax + dz * az) / Math.sqrt(dx * dx + dz * dz);
+                if (score <= bestScore) continue;
+                BlockPos end = openPath(level, feet, dx, dz);
+                if (end != null) {
+                    bestScore = score;
+                    best = end;
+                }
+            }
+        }
+        // 積んでいる途中なら置き終える
+        if (pillar != null) {
+            if (mob.getY() >= pillar.getY() + 1.0) {
+                place(level, pillar);
+                pillar = null;
+            } else if (mob.onGround()) pillar = null;
+            return;
+        }
+        if (fleeTower && mob.getY() >= enemy.getY() + 4) return; // 十分な高さなら待つ
+        if (best != null && !fleeTower) {
+            if (mob.isInWater()) swim(best);
+            else move(best);
+            return;
+        }
+        fleeTower = true;
+        if (age % 4 != 0) return; // 1個ずつ置く
+        int tx = (int) Math.signum(Math.round(-ax)), tz = (int) Math.signum(Math.round(-az));
+        for (BlockPos side : new BlockPos[] {feet.offset(tx, 0, 0), feet.offset(0, 0, tz)}) {
+            if (side.equals(feet)) continue;
+            for (BlockPos p : new BlockPos[] {side, side.above()}) {
+                if (level.getBlockState(p).canBeReplaced()) {
+                    place(level, p);
+                    return;
+                }
+            }
+        }
+        // 塞いだら上へ積んで離れる
+        if (mob.onGround() && !solid(level, feet.above(2)) && hasBlocks()) {
+            pillar = feet;
+            mob.getJumpControl().jump();
+        }
+    }
+
+    /** 掘らずに3ブロック進めるなら行き先を返す(1段の上りはOK、穴は不可) */
+    private BlockPos openPath(ServerLevel level, BlockPos from, int dx, int dz) {
+        BlockPos p = from;
+        for (int i = 0; i < 3; i++) {
+            // 斜めは角をすり抜けられないので両側も空いている必要がある
+            if (dx != 0 && dz != 0 && (blocking(level, p.offset(dx, 0, 0)) || blocking(level, p.offset(0, 0, dz))))
+                return null;
+            BlockPos next = p.offset(dx, 0, dz);
+            if (solid(level, next) && blocking(level, next)) next = next.above();
+            if (solid(level, next) && blocking(level, next) || solid(level, next.above())) return null;
+            if (!solid(level, next) && !safeBelow(level, next)) return null;
+            p = next;
+        }
+        return p;
+    }
+
     /** 敵が近ければ離れながら食べる。肉1個でハート4個分回復 */
     private void eat(ServerLevel level, LivingEntity enemy) {
         mob.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(steak > 0 ? Items.COOKED_BEEF : Items.BEEF));
         if (shelter == null && enemy != null && mob.distanceToSqr(enemy) < 144) {
-            BlockPos feet = mob.blockPosition();
-            travel(level, feet.offset(Integer.signum(feet.getX() - enemy.getBlockX()) * 8, 0,
-                    Integer.signum(feet.getZ() - enemy.getBlockZ()) * 8));
+            escape(level, enemy);
         } else mob.getNavigation().stop();
         if (eatTicks % 8 == 0) swingArm();
         if (--eatTicks == 0) {
@@ -815,7 +886,7 @@ public class Raider {
         } else {
             // 開けた場所で近ければ、下がって踏み込むダッシュ攻撃を繰り返す
             boolean open = dist < 6 && Math.abs(enemy.getY() - mob.getY()) < 1.5
-                    && !mob.horizontalCollision && !mob.isInWater() && mob.hasLineOfSight(enemy);
+                    && !mob.isInWater() && mob.hasLineOfSight(enemy) && clearLine(level, enemy);
             if (cooldown == 0 && reaches(enemy)) attack(level, enemy);
             if (open) rush(level, enemy);
             else if (!reaches(enemy)) travel(level, enemy.blockPosition());
@@ -849,6 +920,17 @@ public class Raider {
         }
         level.addFreshEntity(arrow);
         level.playSound(null, mob.getX(), mob.getY(), mob.getZ(), SoundEvents.SKELETON_SHOOT, SoundSource.HOSTILE, 1.0F, 1.0F);
+    }
+
+    /** 相手まで、段差も穴もなくまっすぐ行けるか。違えば経路探索で追う(段差は跳ぶ) */
+    private boolean clearLine(ServerLevel level, LivingEntity enemy) {
+        double dx = enemy.getX() - mob.getX(), dz = enemy.getZ() - mob.getZ();
+        double flat = Math.max(0.01, Math.sqrt(dx * dx + dz * dz));
+        for (double d = 0.5; d < flat; d += 0.5) {
+            BlockPos p = BlockPos.containing(mob.getX() + dx / flat * d, mob.getY() + 0.5, mob.getZ() + dz / flat * d);
+            if (blocking(level, p) || !solid(level, p) && !safeBelow(level, p)) return false;
+        }
+        return true;
     }
 
     /** 殴った直後は少し下がり、次の攻撃の前に踏み込む */
@@ -913,10 +995,12 @@ public class Raider {
             if (!farFrom(goal) || !startBoat(level, goal)) swim(goal);
             return;
         }
+        if (stepUp(level, goal)) return;
         if (door != null) {
             goThroughDoor(level);
             return;
         }
+        if (followRoute(level, goal)) return;
         if (mob.onGround() && farFrom(goal) && crossWater(level, goal)) return;
         if (goal.getY() < mob.blockPosition().getY() - 3 && mob.onGround() && dropDown(level, goal, 4)) return;
         if (age < detourUntil) {
@@ -981,7 +1065,10 @@ public class Raider {
                 double flat = Math.max(0.01, Math.sqrt(dx * dx + dz * dz));
                 boolean wantDown = goal.getY() < y - 1;
                 double gx = goal.getX() + 0.5 - mob.getX(), gz = goal.getZ() + 0.5 - mob.getZ();
-                if (wantDown && (inv[BUCKET] > 0 || safeBelow(level, under.above()))) { // 外へ踏み出して降りる
+                if (dx * gx + dz * gz > 0) { // 足場が進行方向にある=乗り上げた直後なので、上へ進み切る
+                    mob.getNavigation().stop();
+                    mob.setDeltaMovement(dx / flat * 0.15, mob.getDeltaMovement().y, dz / flat * 0.15);
+                } else if (wantDown && (inv[BUCKET] > 0 || safeBelow(level, under.above()))) { // 外へ踏み出して降りる
                     mob.getNavigation().stop();
                     mob.setDeltaMovement(-dx / flat * 0.2, mob.getDeltaMovement().y, -dz / flat * 0.2);
                 } else if (hasBlocks() && (!wantDown || gx * gx + gz * gz > 9)
@@ -1241,6 +1328,61 @@ public class Raider {
             return true;
         }
         return false;
+    }
+
+    /** 1段の壁にぶつかったら、どの移動方法の途中でも跳び乗る */
+    private boolean stepUp(ServerLevel level, BlockPos goal) {
+        if (!mob.onGround() || !mob.horizontalCollision) return false;
+        BlockPos feet = BlockPos.containing(mob.getX(), mob.getY() + 0.5, mob.getZ());
+        if (solid(level, feet.above(2))) return false;
+        double gx = goal.getX() + 0.5 - mob.getX(), gz = goal.getZ() + 0.5 - mob.getZ();
+        Direction first = Math.abs(gx) > Math.abs(gz) ? (gx > 0 ? Direction.EAST : Direction.WEST)
+                : (gz > 0 ? Direction.SOUTH : Direction.NORTH);
+        Direction second = Math.abs(gx) > Math.abs(gz) ? (gz > 0 ? Direction.SOUTH : Direction.NORTH)
+                : (gx > 0 ? Direction.EAST : Direction.WEST);
+        for (Direction d : new Direction[] {first, second}) {
+            BlockPos front = feet.relative(d);
+            var shape = level.getBlockState(front).getCollisionShape(level, front);
+            if (shape.isEmpty() || solid(level, front.above())) continue;
+            double height = front.getY() + shape.max(Direction.Axis.Y) - mob.getY();
+            if (height <= 0.6 || height > 1.25) continue;
+            mob.getJumpControl().jump();
+            mob.setDeltaMovement(d.getStepX() * 0.15, mob.getDeltaMovement().y, d.getStepZ() * 0.15);
+            stepTarget = front.above();
+            move(stepTarget);
+            return true;
+        }
+        return false;
+    }
+
+    /** 目的地(遠ければ途中)まで歩いて行ける道があれば、橋や掘削より優先する */
+    private boolean followRoute(ServerLevel level, BlockPos goal) {
+        if (age < noRouteUntil) return false;
+        if (age % 40 == 0) { // 道があるのに進めていなければ、しばらく別の方法にする
+            if (routed && routeFrom != null && mob.blockPosition().distSqr(routeFrom) < 2) {
+                routed = false;
+                noRouteUntil = age + 100;
+                return false;
+            }
+            routeFrom = mob.blockPosition();
+        }
+        if (age % 20 != 0 || !mob.onGround()) return routed && !mob.getNavigation().isDone();
+        double dx = goal.getX() - mob.getX(), dz = goal.getZ() - mob.getZ();
+        double flat = Math.sqrt(dx * dx + dz * dz);
+        BlockPos way = goal;
+        if (flat > 32) {
+            int x = (int) Math.floor(mob.getX() + dx / flat * 32);
+            int z = (int) Math.floor(mob.getZ() + dz / flat * 32);
+            int y = dim == 0 ? level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z) : mob.blockPosition().getY();
+            way = new BlockPos(x, y, z);
+        }
+        var path = mob.getNavigation().createPath(way, 1);
+        routed = path != null && path.canReach();
+        if (routed) {
+            mob.getNavigation().moveTo(path, 1.0);
+            stuckTicks = 0;
+        }
+        return routed;
     }
 
     /** 道がないとき: 掘る・積む・橋をかける・跳ぶ */
