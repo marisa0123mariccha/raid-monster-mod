@@ -101,6 +101,7 @@ public class Raider {
     private BlockPos anchor, detour; // detour は回り道の行き先
     private int detourUntil, lostTicks, exploreStep, noRouteUntil, hurtAt;
     private float lastHealth;
+    private int wallTicks; // 水中で岸にぶつかり続けている時間
     private boolean routed, fleeTower; // 歩ける道がある / 逃げながら積んでいる
     private BlockPos routeFrom;
     private static long lastDashHit; // 部隊全体で最後にダッシュ攻撃した時刻
@@ -379,7 +380,8 @@ public class Raider {
         if (mob.isInWater()) {
             // 水流の勢いを毎tick打ち消し、顔が沈んだら浮き上がる
             double up = mob.isUnderWater() ? 0.12 : mob.getDeltaMovement().y;
-            mob.setDeltaMovement(0, up, 0);
+            // 横の勢いは消さない(消すと掘りに行く移動まで止まる)。泳ぐ処理が速度を直接決める
+            mob.setDeltaMovement(mob.getDeltaMovement().x, up, mob.getDeltaMovement().z);
         }
         if (age % 10 == 0) pickUp(level);
         if (age % 4 == 0) solidifyLava(level);
@@ -524,7 +526,7 @@ public class Raider {
         }
         if (fleeTower && mob.getY() >= enemy.getY() + 4) return; // 十分な高さなら待つ
         if (best != null && !fleeTower) {
-            if (mob.isInWater()) swim(best);
+            if (mob.isInWater()) swim(level, best);
             else {
                 move(best);
                 // 段差を越え、開けた場所ではプレイヤーのようにダッシュジャンプする
@@ -820,6 +822,13 @@ public class Raider {
 
     /** 階段状に掘り下げ、深い所では横に掘り進む */
     private void digDown(ServerLevel level, int depth) {
+        if (mob.isInWater()) { // 水の中では掘り下げず、先に岸へ上がる
+            BlockPos shore = findShore(level);
+            if (shore != null) {
+                swim(level, shore);
+                return;
+            }
+        }
         BlockPos feet = mob.blockPosition();
         Direction dir = Direction.from2DDataValue((id + turn) % 4);
         BlockPos front = feet.relative(dir);
@@ -1001,7 +1010,7 @@ public class Raider {
         boolean bobbing = !mob.onGround()
                 && level.getBlockState(BlockPos.containing(mob.getX(), mob.getY() - 0.6, mob.getZ())).is(Blocks.WATER);
         if (mob.isInWater() || bobbing) {
-            if (!farFrom(goal) || !startBoat(level, goal)) swim(goal);
+            if (!farFrom(goal) || !startBoat(level, goal)) swim(level, goal);
             return;
         }
         if (stepUp(level, goal)) return;
@@ -1042,14 +1051,43 @@ public class Raider {
         if (!mob.getNavigation().moveTo(way.getX() + 0.5, way.getY(), way.getZ() + 0.5, 1.0)) stuckTicks = 40;
     }
 
+    /** 近い順に、立てる陸地を探す */
+    private BlockPos findShore(ServerLevel level) {
+        BlockPos c = mob.blockPosition();
+        for (int r = 1; r <= 24; r++) {
+            for (int dx = -r; dx <= r; dx++) {
+                for (int dz = -r; dz <= r; dz++) {
+                    if (Math.max(Math.abs(dx), Math.abs(dz)) != r) continue;
+                    for (int dy = -1; dy <= 6; dy++) {
+                        BlockPos p = c.offset(dx, dy, dz);
+                        if (solid(level, p.below()) && !solid(level, p) && !solid(level, p.above())
+                                && level.getBlockState(p).getFluidState().isEmpty()) return p;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
     /** 水中は経路探索を使わず、目的地へまっすぐ泳ぐ */
-    private void swim(BlockPos goal) {
+    private void swim(ServerLevel level, BlockPos goal) {
         mob.getNavigation().stop();
         pillar = null;
         stuckTicks = 0;
         double dx = goal.getX() + 0.5 - mob.getX();
         double dz = goal.getZ() + 0.5 - mob.getZ();
         double flat = Math.max(0.01, Math.sqrt(dx * dx + dz * dz));
+        // 岸が高くて登れないときは、足元にブロックを置いて1段ずつ上がる
+        if (mob.horizontalCollision) wallTicks++;
+        else if (wallTicks > 0) wallTicks--;
+        BlockPos feet = mob.blockPosition();
+        if (wallTicks > 20 && hasBlocks() && !solid(level, feet.above()) && !solid(level, feet.above(2))
+                && level.getBlockState(feet).canBeReplaced()) {
+            place(level, feet);
+            mob.snapTo(mob.getX(), feet.getY() + 1, mob.getZ(), mob.getYRot(), mob.getXRot());
+            wallTicks = 12; // 次の段は少し待ってから
+            return;
+        }
         double up = mob.getDeltaMovement().y;
         if (mob.horizontalCollision) up = 0.35; // 岸や段差をよじ登る
         else if (goal.getY() < mob.getY() - 1 && flat < 2) up = -0.15; // 真下の目的地へは潜る
@@ -1534,6 +1572,18 @@ public class Raider {
         return BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
     }
 
+    /** 掘る音・置く音(壊れた瞬間の音はゲーム側で鳴る) */
+    private void blockSound(ServerLevel level, BlockPos p, BlockState state, boolean placing) {
+        String n = name(state);
+        var sound = n.endsWith("_log") || n.endsWith("_planks") || n.equals("crafting_table")
+                ? (placing ? SoundEvents.WOOD_PLACE : SoundEvents.WOOD_HIT)
+            : n.endsWith("dirt") || n.equals("grass_block") || n.equals("gravel") || n.endsWith("sand")
+                ? (placing ? SoundEvents.GRAVEL_PLACE : SoundEvents.GRAVEL_HIT)
+                : (placing ? SoundEvents.STONE_PLACE : SoundEvents.STONE_HIT);
+        level.playSound(null, p.getX() + 0.5, p.getY() + 0.5, p.getZ() + 0.5, sound, SoundSource.BLOCKS,
+                placing ? 1.0F : 0.4F, 0.8F);
+    }
+
     private void stopBreaking(ServerLevel level) {
         if (breaking != null) level.destroyBlockProgress(mob.getId(), breaking, -1);
         breaking = null;
@@ -1581,8 +1631,10 @@ public class Raider {
         if (mob.isUnderWater()) speed /= 5; // 顔まで沈んでいる時だけ遅くする(空中の減速はなし)
 
         mob.getNavigation().stop();
+        if (mob.isInWater()) mob.setDeltaMovement(0, mob.getDeltaMovement().y, 0);
         mob.setItemSlot(EquipmentSlot.MAINHAND, best);
         mob.getLookControl().setLookAt(p.getX() + 0.5, p.getY() + 0.5, p.getZ() + 0.5);
+        if (breakTicks % 4 == 0) blockSound(level, p, state, false);
         if (breakTicks++ % 5 == 0) swingArm();
         progress += hardness == 0 ? 1 : speed / hardness / (correct ? 30 : 100);
         level.destroyBlockProgress(mob.getId(), p, Math.min(9, (int) (progress * 10)));
@@ -1628,6 +1680,7 @@ public class Raider {
         else if (inv[PLANKS] > 0) { inv[PLANKS]--; block = Blocks.OAK_PLANKS; }
         else return;
         level.setBlockAndUpdate(p, block.defaultBlockState());
+        blockSound(level, p, block.defaultBlockState(), true);
         swingArm();
     }
 
@@ -1690,6 +1743,7 @@ public class Raider {
                 inv[enchant ? ENCHANTER : TABLE]--;
                 Block block = enchant ? Blocks.ENCHANTING_TABLE : Blocks.CRAFTING_TABLE;
                 level.setBlockAndUpdate(p, block.defaultBlockState());
+                blockSound(level, p, block.defaultBlockState(), true);
                 placedBlock = p;
                 craftTicks = enchant ? 60 : 30;
                 return true;
