@@ -1572,18 +1572,6 @@ public class Raider {
         return BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
     }
 
-    /** 掘る音・置く音(壊れた瞬間の音はゲーム側で鳴る) */
-    private void blockSound(ServerLevel level, BlockPos p, BlockState state, boolean placing) {
-        String n = name(state);
-        var sound = n.endsWith("_log") || n.endsWith("_planks") || n.equals("crafting_table")
-                ? (placing ? SoundEvents.WOOD_PLACE : SoundEvents.WOOD_HIT)
-            : n.endsWith("dirt") || n.equals("grass_block") || n.equals("gravel") || n.endsWith("sand")
-                ? (placing ? SoundEvents.GRAVEL_PLACE : SoundEvents.GRAVEL_HIT)
-                : (placing ? SoundEvents.STONE_PLACE : SoundEvents.STONE_HIT);
-        level.playSound(null, p.getX() + 0.5, p.getY() + 0.5, p.getZ() + 0.5, sound, SoundSource.BLOCKS,
-                placing ? 1.0F : 0.4F, 0.8F);
-    }
-
     private void stopBreaking(ServerLevel level) {
         if (breaking != null) level.destroyBlockProgress(mob.getId(), breaking, -1);
         breaking = null;
@@ -1634,7 +1622,6 @@ public class Raider {
         if (mob.isInWater()) mob.setDeltaMovement(0, mob.getDeltaMovement().y, 0);
         mob.setItemSlot(EquipmentSlot.MAINHAND, best);
         mob.getLookControl().setLookAt(p.getX() + 0.5, p.getY() + 0.5, p.getZ() + 0.5);
-        if (breakTicks % 4 == 0) blockSound(level, p, state, false);
         if (breakTicks++ % 5 == 0) swingArm();
         progress += hardness == 0 ? 1 : speed / hardness / (correct ? 30 : 100);
         level.destroyBlockProgress(mob.getId(), p, Math.min(9, (int) (progress * 10)));
@@ -1680,7 +1667,6 @@ public class Raider {
         else if (inv[PLANKS] > 0) { inv[PLANKS]--; block = Blocks.OAK_PLANKS; }
         else return;
         level.setBlockAndUpdate(p, block.defaultBlockState());
-        blockSound(level, p, block.defaultBlockState(), true);
         swingArm();
     }
 
@@ -1743,7 +1729,6 @@ public class Raider {
                 inv[enchant ? ENCHANTER : TABLE]--;
                 Block block = enchant ? Blocks.ENCHANTING_TABLE : Blocks.CRAFTING_TABLE;
                 level.setBlockAndUpdate(p, block.defaultBlockState());
-                blockSound(level, p, block.defaultBlockState(), true);
                 placedBlock = p;
                 craftTicks = enchant ? 60 : 30;
                 return true;

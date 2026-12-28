@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "raiders",
-  "version": "42.0.0",
+  "version": "41.0.0",
   "name": "Raiders",
   "description": "資材を集めてプレイヤーを狙うゾンビとスケルトンの部隊",
   "environment": "*",
