@@ -10,8 +10,10 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
+import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
+import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -1572,6 +1574,18 @@ public class Raider {
         return BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
     }
 
+    /** 掘る音・置く音(壊れた瞬間の音はゲーム側で鳴る) */
+    private void blockSound(ServerLevel level, BlockPos p, BlockState state, boolean placing) {
+        String n = name(state);
+        String kind = n.endsWith("_log") || n.endsWith("_planks") || n.equals("crafting_table") ? "wood"
+            : n.endsWith("dirt") || n.equals("grass_block") || n.equals("gravel") || n.endsWith("sand") ? "gravel" : "stone";
+        // 26.4の音の定数に頼らず、音の名前で指定する
+        SoundEvent sound = SoundEvent.createVariableRangeEvent(
+                Identifier.withDefaultNamespace("block." + kind + (placing ? ".place" : ".hit")));
+        level.playSound(null, p.getX() + 0.5, p.getY() + 0.5, p.getZ() + 0.5, sound, SoundSource.BLOCKS,
+                placing ? 1.0F : 0.4F, 0.8F);
+    }
+
     private void stopBreaking(ServerLevel level) {
         if (breaking != null) level.destroyBlockProgress(mob.getId(), breaking, -1);
         breaking = null;
@@ -1622,6 +1636,7 @@ public class Raider {
         if (mob.isInWater()) mob.setDeltaMovement(0, mob.getDeltaMovement().y, 0);
         mob.setItemSlot(EquipmentSlot.MAINHAND, best);
         mob.getLookControl().setLookAt(p.getX() + 0.5, p.getY() + 0.5, p.getZ() + 0.5);
+        if (breakTicks % 4 == 0) blockSound(level, p, state, false);
         if (breakTicks++ % 5 == 0) swingArm();
         progress += hardness == 0 ? 1 : speed / hardness / (correct ? 30 : 100);
         level.destroyBlockProgress(mob.getId(), p, Math.min(9, (int) (progress * 10)));
@@ -1667,6 +1682,7 @@ public class Raider {
         else if (inv[PLANKS] > 0) { inv[PLANKS]--; block = Blocks.OAK_PLANKS; }
         else return;
         level.setBlockAndUpdate(p, block.defaultBlockState());
+        blockSound(level, p, block.defaultBlockState(), true);
         swingArm();
     }
 
@@ -1729,6 +1745,7 @@ public class Raider {
                 inv[enchant ? ENCHANTER : TABLE]--;
                 Block block = enchant ? Blocks.ENCHANTING_TABLE : Blocks.CRAFTING_TABLE;
                 level.setBlockAndUpdate(p, block.defaultBlockState());
+                blockSound(level, p, block.defaultBlockState(), true);
                 placedBlock = p;
                 craftTicks = enchant ? 60 : 30;
                 return true;
